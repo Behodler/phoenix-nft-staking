@@ -121,7 +121,9 @@ contract BatchNFTMinterNudgeDiscountLockableBoostTest is NudgeDiscountLockableFi
         batch.setMaxFreePerBatch(0);
         vm.expectRevert(BatchNFTMinterNudgeDiscountLockable.BatchMint__ZeroBoostDivisor.selector);
         batch.setOverflowNFTsPerBoostPoint(0);
-        vm.expectRevert(abi.encodeWithSelector(BatchNFTMinterNudgeDiscountLockable.BatchMint__BoostTooHigh.selector, 50));
+        vm.expectRevert(
+            abi.encodeWithSelector(BatchNFTMinterNudgeDiscountLockable.BatchMint__BoostTooHigh.selector, 50)
+        );
         batch.setMaxBoost(50);
         batch.setMaxBoost(0);
         vm.stopPrank();
@@ -164,7 +166,9 @@ contract BatchNFTMinterNudgeDiscountLockableBoostTest is NudgeDiscountLockableFi
         uint256 remainder = batch.availablePotUSDC();
         vm.startPrank(owner);
         vm.expectRevert(
-            abi.encodeWithSelector(BatchNFTMinterNudgeDiscountLockable.Rescue__ReservedFunds.selector, remainder + 1, remainder)
+            abi.encodeWithSelector(
+                BatchNFTMinterNudgeDiscountLockable.Rescue__ReservedFunds.selector, remainder + 1, remainder
+            )
         );
         batch.rescueERC20(IERC20(address(usdc)), owner, remainder + 1);
         batch.rescueERC20(IERC20(address(usdc)), owner, remainder);
@@ -420,7 +424,9 @@ contract BatchNFTMinterNudgeDiscountLockableBoostTest is NudgeDiscountLockableFi
         uint256 callerBefore = usds.balanceOf(caller);
         vm.prank(caller);
         vm.expectRevert(
-            abi.encodeWithSelector(BatchNFTMinterNudgeDiscountLockable.BatchMint__BoostNotAvailable.selector, boost, live)
+            abi.encodeWithSelector(
+                BatchNFTMinterNudgeDiscountLockable.BatchMint__BoostNotAvailable.selector, boost, live
+            )
         );
         batch.batchMint(total, boost, recipient, paidCost, _bonusTokens(), _zeros());
         assertEq(usds.balanceOf(caller), callerBefore, "nothing moved");

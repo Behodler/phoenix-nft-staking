@@ -309,7 +309,9 @@ contract BatchNFTMinterNudgeDiscountLockableTest is NudgeDiscountLockableFixture
     function test_Revert_TotalMismatch_direct() public {
         _fundPot(10e6);
         vm.prank(caller);
-        vm.expectRevert(abi.encodeWithSelector(BatchNFTMinterNudgeDiscountLockable.BatchMint__TotalMismatch.selector, 2, 3));
+        vm.expectRevert(
+            abi.encodeWithSelector(BatchNFTMinterNudgeDiscountLockable.BatchMint__TotalMismatch.selector, 2, 3)
+        );
         batch.batchMint(3, 0, recipient, type(uint256).max, _bonusTokens(), _zeros());
     }
 
@@ -321,7 +323,9 @@ contract BatchNFTMinterNudgeDiscountLockableTest is NudgeDiscountLockableFixture
         _fundPot(10e6);
         uint256 callerBefore = usds.balanceOf(caller);
         vm.prank(caller);
-        vm.expectRevert(abi.encodeWithSelector(BatchNFTMinterNudgeDiscountLockable.BatchMint__TotalMismatch.selector, 4, 2));
+        vm.expectRevert(
+            abi.encodeWithSelector(BatchNFTMinterNudgeDiscountLockable.BatchMint__TotalMismatch.selector, 4, 2)
+        );
         batch.batchMint(quotedTotal, 0, recipient, type(uint256).max, _bonusTokens(), _zeros());
         assertEq(usds.balanceOf(caller), callerBefore);
         assertEq(batch.pendingBuyUSDC(), 0);
@@ -361,7 +365,9 @@ contract BatchNFTMinterNudgeDiscountLockableTest is NudgeDiscountLockableFixture
         _fundPot(11e6);
         uint256 callerBefore = usds.balanceOf(caller);
         vm.prank(caller);
-        vm.expectRevert(abi.encodeWithSelector(BatchNFTMinterNudgeDiscountLockable.BatchMint__TotalMismatch.selector, 2, 4));
+        vm.expectRevert(
+            abi.encodeWithSelector(BatchNFTMinterNudgeDiscountLockable.BatchMint__TotalMismatch.selector, 2, 4)
+        );
         batch.batchMint(quotedTotal, 0, recipient, type(uint256).max, _bonusTokens(), _zeros());
         assertEq(usds.balanceOf(caller), callerBefore);
     }
@@ -375,7 +381,9 @@ contract BatchNFTMinterNudgeDiscountLockableTest is NudgeDiscountLockableFixture
         uint256 callerBefore = usds.balanceOf(caller);
         vm.prank(caller);
         vm.expectRevert(
-            abi.encodeWithSelector(BatchNFTMinterNudgeDiscountLockable.BatchMint__MaxPaymentExceeded.selector, P0, P0 - 1)
+            abi.encodeWithSelector(
+                BatchNFTMinterNudgeDiscountLockable.BatchMint__MaxPaymentExceeded.selector, P0, P0 - 1
+            )
         );
         batch.batchMint(2, 0, recipient, P0 - 1, _bonusTokens(), _zeros());
         assertEq(usds.balanceOf(caller), callerBefore);
@@ -490,7 +498,10 @@ contract BatchNFTMinterNudgeDiscountLockableTest is NudgeDiscountLockableFixture
         vm.prank(caller);
         vm.expectRevert(
             abi.encodeWithSelector(
-                BatchNFTMinterNudgeDiscountLockable.BatchMint__BonusTokenMismatch.selector, 0, address(phUSD), address(kendu)
+                BatchNFTMinterNudgeDiscountLockable.BatchMint__BonusTokenMismatch.selector,
+                0,
+                address(phUSD),
+                address(kendu)
             )
         );
         batch.batchMint(2, 0, recipient, P0, stale, _zeros());
@@ -517,7 +528,10 @@ contract BatchNFTMinterNudgeDiscountLockableTest is NudgeDiscountLockableFixture
         // token would otherwise trip (phUSD is not the PSM gem).
         vm.expectRevert(
             abi.encodeWithSelector(
-                BatchNFTMinterNudgeDiscountLockable.BatchMint__BonusTokenMismatch.selector, 0, address(phUSD), address(usdc)
+                BatchNFTMinterNudgeDiscountLockable.BatchMint__BonusTokenMismatch.selector,
+                0,
+                address(phUSD),
+                address(usdc)
             )
         );
         batch.batchMint(2, 0, recipient, P0, stale, new uint256[](3));
@@ -598,7 +612,10 @@ contract BatchNFTMinterNudgeDiscountLockableTest is NudgeDiscountLockableFixture
         assertEq(
             err,
             abi.encodeWithSelector(
-                BatchNFTMinterNudgeDiscountLockable.BatchMint__BonusTokenMismatch.selector, 0, address(phUSD), address(kendu)
+                BatchNFTMinterNudgeDiscountLockable.BatchMint__BonusTokenMismatch.selector,
+                0,
+                address(phUSD),
+                address(kendu)
             )
         );
         assertEq(nft.balanceOf(recipient, IDX), 0, "no NFTs minted");
@@ -682,7 +699,9 @@ contract BatchNFTMinterNudgeDiscountLockableTest is NudgeDiscountLockableFixture
     function test_Revert_UnwhitelistActiveDiscountToken() public {
         vm.prank(owner);
         vm.expectRevert(
-            abi.encodeWithSelector(BatchNFTMinterNudgeDiscountLockable.BatchMint__DiscountTokenIsActive.selector, address(usdc))
+            abi.encodeWithSelector(
+                BatchNFTMinterNudgeDiscountLockable.BatchMint__DiscountTokenIsActive.selector, address(usdc)
+            )
         );
         batch.setNudgeTokenWhitelist(address(usdc), false);
     }
@@ -691,7 +710,9 @@ contract BatchNFTMinterNudgeDiscountLockableTest is NudgeDiscountLockableFixture
         _fundPot(10e6);
         _batch();
         vm.prank(owner);
-        vm.expectRevert(abi.encodeWithSelector(BatchNFTMinterNudgeDiscountLockable.BatchMint__ReservePending.selector, 10e6));
+        vm.expectRevert(
+            abi.encodeWithSelector(BatchNFTMinterNudgeDiscountLockable.BatchMint__ReservePending.selector, 10e6)
+        );
         batch.setDiscountToken(address(0));
     }
 
@@ -718,7 +739,9 @@ contract BatchNFTMinterNudgeDiscountLockableTest is NudgeDiscountLockableFixture
         vm.prank(caller);
         vm.expectRevert(
             abi.encodeWithSelector(
-                BatchNFTMinterNudgeDiscountLockable.BatchMint__DiscountTokenNotGem.selector, address(usdc), address(kendu)
+                BatchNFTMinterNudgeDiscountLockable.BatchMint__DiscountTokenNotGem.selector,
+                address(usdc),
+                address(kendu)
             )
         );
         batch.batchMint(2, 0, recipient, P0, _bonusTokens(), _zeros());
@@ -835,11 +858,17 @@ contract BatchNFTMinterNudgeDiscountLockableTest is NudgeDiscountLockableFixture
     function test_Revert_PercentTooHigh() public {
         vm.startPrank(owner);
         // audit-27 L-04: 100 is no longer a legal discount.
-        vm.expectRevert(abi.encodeWithSelector(BatchNFTMinterNudgeDiscountLockable.BatchMint__PercentTooHigh.selector, 100));
+        vm.expectRevert(
+            abi.encodeWithSelector(BatchNFTMinterNudgeDiscountLockable.BatchMint__PercentTooHigh.selector, 100)
+        );
         batch.setDiscountPercent(100);
-        vm.expectRevert(abi.encodeWithSelector(BatchNFTMinterNudgeDiscountLockable.BatchMint__PercentTooHigh.selector, 101));
+        vm.expectRevert(
+            abi.encodeWithSelector(BatchNFTMinterNudgeDiscountLockable.BatchMint__PercentTooHigh.selector, 101)
+        );
         batch.setDiscountPercent(101);
-        vm.expectRevert(abi.encodeWithSelector(BatchNFTMinterNudgeDiscountLockable.BatchMint__PercentTooHigh.selector, 101));
+        vm.expectRevert(
+            abi.encodeWithSelector(BatchNFTMinterNudgeDiscountLockable.BatchMint__PercentTooHigh.selector, 101)
+        );
         batch.setBurnPercent(101);
         batch.setDiscountPercent(99);
         assertEq(batch.discountPercent(), 99);
@@ -850,9 +879,13 @@ contract BatchNFTMinterNudgeDiscountLockableTest is NudgeDiscountLockableFixture
 
     function test_Revert_PercentTooLow() public {
         vm.startPrank(owner);
-        vm.expectRevert(abi.encodeWithSelector(BatchNFTMinterNudgeDiscountLockable.BatchMint__PercentTooLow.selector, 1));
+        vm.expectRevert(
+            abi.encodeWithSelector(BatchNFTMinterNudgeDiscountLockable.BatchMint__PercentTooLow.selector, 1)
+        );
         batch.setDiscountPercent(1);
-        vm.expectRevert(abi.encodeWithSelector(BatchNFTMinterNudgeDiscountLockable.BatchMint__PercentTooLow.selector, 49));
+        vm.expectRevert(
+            abi.encodeWithSelector(BatchNFTMinterNudgeDiscountLockable.BatchMint__PercentTooLow.selector, 49)
+        );
         batch.setDiscountPercent(49);
         batch.setDiscountPercent(50);
         assertEq(batch.discountPercent(), 50);
@@ -1018,7 +1051,9 @@ contract BatchNFTMinterNudgeDiscountLockableTest is NudgeDiscountLockableFixture
         _fundPot(10e6);
         _batch();
         vm.prank(owner);
-        vm.expectRevert(abi.encodeWithSelector(BatchNFTMinterNudgeDiscountLockable.Rescue__ReservedFunds.selector, 1, 0));
+        vm.expectRevert(
+            abi.encodeWithSelector(BatchNFTMinterNudgeDiscountLockable.Rescue__ReservedFunds.selector, 1, 0)
+        );
         batch.rescueERC20(IERC20(address(usdc)), owner, 1);
     }
 
@@ -1122,7 +1157,10 @@ contract BatchNFTMinterNudgeDiscountLockableTest is NudgeDiscountLockableFixture
         taxed.approve(address(batch), type(uint256).max);
         vm.expectRevert(
             abi.encodeWithSelector(
-                BatchNFTMinterNudgeDiscountLockable.BatchMint__PaymentBudgetExhausted.selector, 0, P0, (P0 * 9500) / 10_000
+                BatchNFTMinterNudgeDiscountLockable.BatchMint__PaymentBudgetExhausted.selector,
+                0,
+                P0,
+                (P0 * 9500) / 10_000
             )
         );
         batch.batchMint(2, 0, recipient, P0, _bonusTokens(), _zeros());

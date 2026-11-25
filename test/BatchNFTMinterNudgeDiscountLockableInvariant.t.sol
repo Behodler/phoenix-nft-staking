@@ -262,9 +262,13 @@ contract NudgeDiscountLockableHandler is Test {
             }
         } catch (bytes memory err) {
             bytes4 sel = bytes4(err);
-            if (sel == BatchNFTMinterNudgeDiscountLockable.BatchMint__NoDiscountAvailable.selector) noDiscountReverts++;
-            else if (sel == BatchNFTMinterNudgeDiscountLockable.BatchMint__TotalMismatch.selector) totalMismatchReverts++;
-            else if (sel == BatchNFTMinterNudgeDiscountLockable.BatchMint__BoostNotAvailable.selector) boostNotAvailableReverts++;
+            if (sel == BatchNFTMinterNudgeDiscountLockable.BatchMint__NoDiscountAvailable.selector) {
+                noDiscountReverts++;
+            } else if (sel == BatchNFTMinterNudgeDiscountLockable.BatchMint__TotalMismatch.selector) {
+                totalMismatchReverts++;
+            } else if (sel == BatchNFTMinterNudgeDiscountLockable.BatchMint__BoostNotAvailable.selector) {
+                boostNotAvailableReverts++;
+            }
         }
     }
 

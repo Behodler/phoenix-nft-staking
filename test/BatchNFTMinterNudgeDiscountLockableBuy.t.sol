@@ -199,7 +199,9 @@ contract BatchNFTMinterNudgeDiscountLockableBuyTest is NudgeDiscountLockableFixt
         _fundPot(50e6); // live pot is NOT reserve and cannot be bought
         vm.startPrank(buyer);
         vm.expectRevert(
-            abi.encodeWithSelector(BatchNFTMinterNudgeDiscountLockable.BatchMint__BuyExceedsReserve.selector, 10e6 + 1, 10e6)
+            abi.encodeWithSelector(
+                BatchNFTMinterNudgeDiscountLockable.BatchMint__BuyExceedsReserve.selector, 10e6 + 1, 10e6
+            )
         );
         batch.buyAndBurn(10e6 + 1, 1, block.timestamp);
         vm.expectRevert(
@@ -329,7 +331,9 @@ contract BatchNFTMinterNudgeDiscountLockableBuyTest is NudgeDiscountLockableFixt
         vm.prank(buyer);
         vm.expectRevert(
             abi.encodeWithSelector(
-                BatchNFTMinterNudgeDiscountLockable.BatchMint__SUSDSAssetMismatch.selector, address(other), address(usds)
+                BatchNFTMinterNudgeDiscountLockable.BatchMint__SUSDSAssetMismatch.selector,
+                address(other),
+                address(usds)
             )
         );
         batch.buyAndBurn(10e6, 1, block.timestamp);
