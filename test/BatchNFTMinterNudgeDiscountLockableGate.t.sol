@@ -155,10 +155,13 @@ contract BatchNFTMinterNudgeDiscountLockableGateTest is NudgeDiscountLockableFix
         assertEq(batch.pendingStakerPhUSD(), (3 * P0 * 50) / 100);
 
         // A following public batch (cap max) mints the leftover.
+        // P0 ramped over the holder's 3 paid mints, so the 7 leftover P0-steps are now 6.99.
+        uint256 leftoverSteps = (7 * P0_USDC * CONV) / _priceAfter(P0, 3);
+        assertEq(leftoverSteps, 6);
         Preview memory q = _previewFor(other);
-        assertEq(q.free, 7, "public batch takes the leftover steps");
+        assertEq(q.free, leftoverSteps, "public batch takes the leftover steps");
         (, uint256 free2,) = _batchAs(other, 0);
-        assertEq(free2, 7);
+        assertEq(free2, leftoverSteps);
         assertEq(batch.pendingBuyUSDC(), pot, "the whole pot is now reserved");
         assertEq(batch.availablePotUSDC(), 0);
     }

@@ -271,6 +271,8 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
         uint256 boost; //            applied boost: liveBoost (preview) or quotedBoost (batchMint)
         uint256 effectivePercent; // min(discountPercent + boost, MAX_DISCOUNT_PERCENT)
         uint256 reservedUSDC; //     pot USDC this batch reserves (<= potUSDC)
+        // story 036 step lock.
+        uint256 potSteps; //         uncapped whole steps, floor(potUSD / P0); what the gate sees
     }
 
     /// @dev Owner parameters for the shared maths, passed into the `pure` `_computeBatch` so the
@@ -282,6 +284,9 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
         uint256 maxBoost;
         uint256 quotedBoost;
         bool useLiveBoost;
+        // story 036: the lock gate's free-NFT cap. `type(uint256).max` = no lock. Kept SEPARATE
+        // from `cap` (`maxFreePerBatch`) because it must never feed `overflowFree`.
+        uint256 lockCap;
     }
 
     /// @dev Reverted when `expectedTotal == 0`.
@@ -730,6 +735,67 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
         }
     }
 
+    /// @notice Uncapped whole discount steps in the pot: `floor(potUSD / P0)` (story 036).
+    /// @dev    Computed exactly as `batchMint` computes the `potSteps` it hands the lock gate after
+    ///         its stream flush: the live pot (`balance - pendingBuyUSDC`) PLUS the un-flushed
+    ///         discount-token stream, converted with the PSM's own sell maths (`tin` included) and
+    ///         divided by the current `configs(dispatcherIndex).price`. NOT capped by
+    ///         `maxFreePerBatch`, so a large reservation can still lapse. The gate uses it to test
+    ///         for a lapse outside a batch (`lock()`). Returns 0 when not computable: no discount
+    ///         token or PSM, no NFT minter, dispatcher index or dispatcher, or `P0 == 0`.
+    function potSteps() external view returns (uint256) {
+        (BatchCtx memory c, uint256 conv, uint256 tin,,) = _previewInputs();
+        if (conv == 0 || c.p0 == 0) return 0;
+        (address dispatcher,,,) = INFTMinterV2(address(tokenMinter)).configs(dispatcherIndex);
+        if (dispatcher == address(0)) return 0;
+        return _netUSD(c.potUSDC, conv, tin) / c.p0;
+    }
+
+    /// @notice `previewBatch` for a specific `caller`, through the lock gate (story 036).
+    /// @dev    Same fields and maths as `previewBatch`, with the free count capped by the cap
+    ///         `lockGate.previewCap(caller, potSteps)` reports (`type(uint256).max` when no gate is
+    ///         set). The lock cap never feeds the overflow boost, so `previewBoost().boost` is the
+    ///         `quotedBoost` to pass for a holder too (its `reservedUSDC` is the UNLOCKED figure,
+    ///         though). When `lockedOut` is true, `batchMint` from `caller` would revert at the
+    ///         gate and the batch fields read zero; `potUSD` and `nextStepUSDC` are still returned.
+    ///         `previewBatch()` stays lock-unaware for ABI compatibility. AN ESTIMATE, like
+    ///         `previewBatch`. A holder must call `batchMint` DIRECTLY: `caller` is matched against
+    ///         `msg.sender`, so a helper contract is not recognised as the holder.
+    /// @return free         See `previewBatch`, capped by the caller's lock cap.
+    /// @return total        The `expectedTotal` for `caller` to pass.
+    /// @return paid         See `previewBatch`.
+    /// @return paidCost     See `previewBatch`.
+    /// @return owed         See `previewBatch`.
+    /// @return potUSD       See `previewBatch` (uncapped, the whole live pot).
+    /// @return nextStepUSDC See `previewBatch`.
+    /// @return lockedOut    True when the gate would refuse `caller`.
+    function previewBatchFor(address caller)
+        external
+        view
+        returns (
+            uint256 free,
+            uint256 total,
+            uint256 paid,
+            uint256 paidCost,
+            uint256 owed,
+            uint256 potUSD,
+            uint256 nextStepUSDC,
+            bool lockedOut
+        )
+    {
+        BatchCtx memory c;
+        bool batchable;
+        (c, nextStepUSDC, batchable, lockedOut) = _previewFor(caller);
+        potUSD = c.potUSD;
+        if (batchable && !lockedOut && c.free != 0) {
+            free = c.free;
+            total = c.total;
+            paid = c.paid;
+            paidCost = c.paidCost;
+            owed = c.owed;
+        }
+    }
+
     /// @notice Safeguard 4 (audit-27 M-01, amortised form): `true` iff, at the CURRENT
     ///         `discountPercent`, `maxFreePerBatch` and `overflowNFTsPerBoostPoint`, one boost
     ///         point costs a donor more overflow than it saves them on the paid half.
@@ -773,6 +839,28 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
         nextStepUSDC = _nextStepUSDC(c.potUSDC, c.potUSD, c.p0, conv, tin);
     }
 
+    /// @dev `previewBatchFor` body (story 036): `_preview` with the caller's lock cap from
+    ///      `lockGate.previewCap`, fed the same uncapped `potSteps` `potSteps()` reports.
+    function _previewFor(address caller)
+        private
+        view
+        returns (BatchCtx memory c, uint256 nextStepUSDC, bool batchable, bool lockedOut)
+    {
+        uint256 conv;
+        uint256 tin;
+        uint256 ratio;
+        (c, conv, tin, ratio, batchable) = _previewInputs();
+        if (conv == 0) return (c, 0, false, false);
+        BatchParams memory q = _params(0, true);
+        IStepLockGate gate = lockGate;
+        if (address(gate) != address(0)) {
+            uint256 steps = c.p0 == 0 ? 0 : _netUSD(c.potUSDC, conv, tin) / c.p0;
+            (q.lockCap, lockedOut) = gate.previewCap(caller, steps);
+        }
+        _computeBatch(c, conv, tin, ratio, q);
+        nextStepUSDC = _nextStepUSDC(c.potUSDC, c.potUSD, c.p0, conv, tin);
+    }
+
     /// @dev Snapshot the owner parameters for `_computeBatch`.
     function _params(uint8 quotedBoost, bool useLiveBoost) private view returns (BatchParams memory q) {
         q.percent = discountPercent;
@@ -781,6 +869,7 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
         q.maxBoost = maxBoost;
         q.quotedBoost = quotedBoost;
         q.useLiveBoost = useLiveBoost;
+        q.lockCap = type(uint256).max;
     }
 
     // =====================================================================
@@ -1051,9 +1140,10 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
         }
     }
 
-    /// @dev Steps 5 + 6: config checks, the pot read NET OF THE RESERVE, the shared maths at the
-    ///      caller's QUOTED boost, and the `BoostNotAvailable` check (before `TotalMismatch`).
-    function _prepareBatch(BatchCtx memory c, uint8 quotedBoost) private view {
+    /// @dev Steps 5 + 6: config checks, the pot read NET OF THE RESERVE, the lock gate (story 036),
+    ///      the shared maths at the caller's QUOTED boost and lock cap, and the `BoostNotAvailable`
+    ///      check (before `TotalMismatch`). Not `view`: the gate's `authorize` writes its state.
+    function _prepareBatch(BatchCtx memory c, uint8 quotedBoost) private {
         IERC20 dt = discountToken;
         ISkyPSM _psm = psm;
         IMintDebtRatio hook = mintDebtHook;
@@ -1066,7 +1156,25 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
         // The reserved USDC is NOT pot: two balances share one holding.
         c.potUSDC = dt.balanceOf(address(this)) - pendingBuyUSDC;
         (, c.p0, c.growthBps,) = INFTMinterV2(address(c.nftMinter)).configs(c.dispatcherIndex);
-        _computeBatch(c, _psm.to18ConversionFactor(), _psm.tin(), hook.ratio(), _params(quotedBoost, false));
+        BatchParams memory q = _params(quotedBoost, false);
+        uint256 conv = _psm.to18ConversionFactor();
+        uint256 tin = _psm.tin();
+
+        // ORDER IS LOAD-BEARING (g) — story 036: the lock gate is consulted HERE, after the flush
+        // (step 3) and the pot read above, with the same uncapped `potSteps` the maths below uses
+        // (so the gate and the batch can never disagree about a lapse), and BEFORE the
+        // `NoDiscountAvailable` / `BoostNotAvailable` / `TotalMismatch` / `MaxPaymentExceeded`
+        // checks, the step-7 reserve, the pull and every mint. A refusal therefore reverts the
+        // batch with nothing moved, and any later revert in the batch rolls the gate's own state
+        // change back (a holder's failed batch leaves the lock intact). The holder is
+        // `msg.sender`: a helper contract calling on a holder's behalf is not recognised.
+        IStepLockGate gate = lockGate;
+        if (address(gate) != address(0)) {
+            c.potSteps = c.p0 == 0 ? 0 : _netUSD(c.potUSDC, conv, tin) / c.p0;
+            q.lockCap = gate.authorize(msg.sender, c.potSteps);
+        }
+
+        _computeBatch(c, conv, tin, hook.ratio(), q);
         if (c.free == 0) revert BatchMint__NoDiscountAvailable();
         if (quotedBoost > c.liveBoost) revert BatchMint__BoostNotAvailable(quotedBoost, uint8(c.liveBoost));
     }
@@ -1114,22 +1222,35 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
     ///          liveBoost = min(maxBoost, overflow / perPoint)
     ///          boost     = useLiveBoost ? liveBoost : quotedBoost    (batchMint rejects quoted > live)
     ///          effective = min(percent + boost, 99)
-    ///          free      = min(potFree, cap)
-    ///          reserved  = potFree > cap ? ceil(potUSDC * free * P0 / potUSD) : potUSDC
+    ///          free      = min(potFree, cap, lockCap)                (lockCap: story 036)
+    ///          reserved  = (free < potFree || lockCap != max)
+    ///                        ? ceil(potUSDC * free * P0 / potUSD) : potUSDC
     ///          total     = ceil(free * 100 / effective);  paid = total - free  (>= 1)
+    ///
+    ///      The lock cap NEVER feeds `overflow` (and so never the boost): pot above a holder's cap
+    ///      is ordinary unreserved pot for the next batch. Any batch with a lock cap (a holder's)
+    ///      reserves only the USDC backing `free * P0`, so its fractional remainder stays pot too
+    ///      (decision D3). With `lockCap == type(uint256).max` this is exactly the predecessor's
+    ///      maths.
     function _computeBatch(BatchCtx memory c, uint256 conv, uint256 tin, uint256 ratio, BatchParams memory q)
         private
         pure
     {
         c.potUSD = _netUSD(c.potUSDC, conv, tin);
         if (q.percent == 0 || c.p0 == 0) return; // free = total = paid = paidCost = owed = 0
-        uint256 free = c.potUSD / c.p0;
-        if (free == 0) return;
+        uint256 potFree = c.potUSD / c.p0;
+        if (potFree == 0) return;
+        uint256 free = potFree;
         if (free > q.cap) {
+            // Overflow derives from `maxFreePerBatch` ONLY, never from the lock cap.
             c.overflowFree = free - q.cap;
             free = q.cap;
-            // Only the USDC backing `free * P0` is reserved; `free * P0 < potUSD`, so this is
-            // strictly a fraction of `potUSDC` and the ceil cannot exceed it.
+        }
+        if (free > q.lockCap) free = q.lockCap;
+        if (free == 0) return; // a zero lock cap: no batch (`NoDiscountAvailable`)
+        if (free < potFree || q.lockCap != type(uint256).max) {
+            // Only the USDC backing `free * P0` is reserved; `free * P0 <= potUSD`, so this is at
+            // most `potUSDC` and the ceil cannot exceed it.
             c.reservedUSDC = Math.mulDiv(c.potUSDC, free * c.p0, c.potUSD, Math.Rounding.Ceil);
         } else {
             c.reservedUSDC = c.potUSDC;
