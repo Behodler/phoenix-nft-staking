@@ -1144,3 +1144,75 @@ directly.
 Runtime size under phStaging2's build profile (solc 0.8.20, optimizer on, 10,000 runs, via_ir):
 20,617 bytes, against the EIP-170 limit of 24,576 (the predecessor measures 19,258 with the same
 command). This repo's own `foundry.toml` stays on legacy codegen with the optimizer off.
+
+## 11. StepLockGate (story 037)
+
+`src/StepLockGate.sol` is the gate §10 consults. A holder burns protocol NFTs (EYE / SCX / FLX,
+indices 1 / 2 / 3) to reserve upcoming discount steps of the lockable minter. Design source:
+phase-2-staging `docs/NudgeLock/step-lock-plan.md` §3.1, §5, §6.
+
+### 11.1 Lifecycle
+
+A lock is `{holder, reserved}`. It is **live** while `potSteps <= reserved` and **lapsed** once the
+pot holds one whole step more (`potSteps >= reserved + 1`). Lapse is computed from the pot every
+time the gate is asked, never stored: no timestamp, keeper or poke. `lock()` reads the minter's
+`potSteps()` view (which includes the un-flushed stream); `authorize` uses the post-flush figure the
+minter passes. §10 pins the two equal.
+
+| Call | Live lock | No live lock |
+|---|---|---|
+| `lock(index, steps)` by the holder | extend: `reserved += steps` | — |
+| `lock(index, steps)` by anyone else | revert `StepLock__Locked(holder, reserved)` | new lock, if no lock is recorded and no public batch is pending |
+| `authorize` for the holder | cap `reserved`; lock ends; `publicBatchRequired = true` | — |
+| `authorize` for anyone else | revert `StepLock__Locked(holder, reserved)` | cap `type(uint256).max`; ends a recorded (lapsed) lock; clears `publicBatchRequired` |
+
+- `lock` burns `steps * NFTS_PER_STEP` (1, hardcoded) of `index` from **`msg.sender`**, after its
+  effects. NFTMinterV2's `burn(holder, ...)` checks no approval and no pause, so the gate takes no
+  holder / from argument anywhere; a third party's NFTs are never touched.
+- Every reservation (new or extended) must be `<= maxReservedSteps` and `< maxFreePerBatch` (read
+  live from the minter), and must be live at birth: `lock` reverts `StepLock__WouldBeLapsed` rather
+  than burn into a lock the pot has already passed.
+- There is no escrow and no refund. Minting early forfeits the undelivered steps; never claiming
+  forfeits the burned NFTs (the steps go to the public at lapse). A holder batch that reverts
+  (`NoDiscountAvailable` below one step, `TotalMismatch`, ...) rolls back the gate's claim, so the
+  lock survives.
+- At lapse the public, the former holder included, may mint the whole pot (accepted sniping race).
+- `clearLock()` (owner) ends a recorded lock, live or lapsed, with no refund, and sets
+  `publicBatchRequired`.
+
+### 11.2 Gap rule (D2)
+
+Hardcoded on. After a claim or a `clearLock`, `lock` reverts `StepLock__PublicBatchRequired` until a
+public batch has run. A lapsed lock stays recorded, and `lock` reverts `StepLock__LockRecorded` until
+a public batch ends it. So at least one public batch separates any two locks, and a holder cannot
+claim and relock in one transaction. Once lapsed, the former holder's own batch counts as public.
+
+### 11.3 `enable()` guard (§6, D8)
+
+`enabled` is false at deploy and `lock` reverts `StepLock__NotEnabled` until the owner calls
+`enable()`, which reverts unless, over the accepted indices' `configs(i).price`:
+
+- at least one index is accepted (`StepLock__NoAcceptedIndices`);
+- `min > 0` and `(max - min) * 10_000 <= maxPriceSpreadBps * min` (`StepLock__PriceSpread`);
+- the step price `configs(minter.dispatcherIndex()).price` is strictly above `max * 1e12`
+  (`StepLock__NoMargin`).
+
+The protocol NFTs are priced in USDC (6 dp) and the step in USDS (18 dp), hence the `1e12`
+normalisation. The scale is a constant: re-pointing a protocol index to a dispatcher with other
+prime-token decimals would need a new gate. The check runs only at `enable()`, never on `lock`; a
+`disable()` / `enable()` cycle re-checks.
+
+### 11.4 Admin state never bricks the minter
+
+`authorize` is minter-only and NOT gated by pause or `enabled`: pausing (PauserV2 hybrid, `lock`
+only) or disabling the gate stops new locks but keeps enforcing a live lock and lets every batch
+through otherwise. To stop all batches, pause the minter; to drop lock enforcement, `clearLock()` or
+`setLockGate(address(0))` on the minter.
+
+### 11.5 Parameters
+
+All owner parameters are constructor arguments (no silent defaults): accepted indices (rejecting
+0 and the step index), `maxReservedSteps` (below `maxFreePerBatch`; lowering it keeps an existing
+reservation but blocks extension), `maxPriceSpreadBps`. The plan's D1 values are 1/2/3, 10 and 10;
+the phStaging2 deploy scripts pass them. Runtime size in this repo's build (optimizer off): 10,778
+bytes.
