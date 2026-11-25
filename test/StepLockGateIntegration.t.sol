@@ -241,7 +241,8 @@ contract StepLockGateIntegrationTest is NudgeDiscountLockableFixture {
         assertEq(h, address(0), "lock ended");
 
         // The undelivered steps are forfeit: the next pot is public (after the gap rule clears).
-        _fundPot(3 * P0_USDC);
+        // The paid mints raised P0 by 1 bp each, so fund 3.5 steps' USDC for 3 whole steps.
+        _fundPot(3 * P0_USDC + P0_USDC / 2);
         assertFalse(_previewFor(other).lockedOut);
         (, free,) = _batchAs(other);
         assertEq(free, 3);
@@ -322,7 +323,7 @@ contract StepLockGateIntegrationTest is NudgeDiscountLockableFixture {
         vm.expectRevert(StepLockGate.StepLock__PublicBatchRequired.selector);
         gate.lock(1, 1);
 
-        _fundPot(P0_USDC);
+        _fundPot(P0_USDC + P0_USDC / 2); // P0 grew 1 bp per paid mint: 1.5 steps' USDC for 1 step
         _batchAs(other); // public batch
         assertFalse(gate.publicBatchRequired());
         _lock(other, 1, 1);
@@ -363,7 +364,7 @@ contract StepLockGateIntegrationTest is NudgeDiscountLockableFixture {
 
     function test_Lock_bornLapsedAgainstUnflushedStream_reverts() public {
         _donate(address(usdc), 10 * P0_USDC);
-        vm.warp(block.timestamp + 5 days); // 5 steps accrued, un-flushed
+        vm.warp(block.timestamp + 5 days + 1 hours); // just over 5 steps accrued, un-flushed
         assertEq(batch.potSteps(), 5);
         vm.prank(holder);
         vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__WouldBeLapsed.selector, 5, 4));
@@ -377,7 +378,8 @@ contract StepLockGateIntegrationTest is NudgeDiscountLockableFixture {
 
     function test_HolderBatch_collectsFullBonusStreams() public {
         _lock(holder, 1, 3);
-        _donate(address(usdc), 3 * P0_USDC); // 3 steps over 10 days
+        // 3.5 steps over 10 days (stream accrual floors): 3 whole steps, still live at 3 reserved.
+        _donate(address(usdc), 3 * P0_USDC + P0_USDC / 2);
         _donate(address(phUSD), 300e18); // over 30 days
         _donate(address(kendu), 600e18);
         vm.warp(block.timestamp + 10 days);
