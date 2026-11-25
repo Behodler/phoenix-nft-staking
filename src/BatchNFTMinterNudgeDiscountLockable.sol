@@ -883,14 +883,23 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
     ///         every bonus balance. The discount is `discountPercent` plus the caller's
     ///         `quotedBoost`, clamped to `MAX_DISCOUNT_PERCENT`, so `paid >= 1` ALWAYS.
     ///
-    /// @dev    NORMATIVE EXECUTION ORDER (story 033; mirrored in `docs/multi-token-nudge.md` §9):
+    ///         Story 036: when `lockGate` is set, the gate is asked first
+    ///         (`authorize(msg.sender, potSteps)`). It may refuse the caller (its revert propagates
+    ///         unwrapped) or cap the batch: `free = min(potUSD / P0, maxFreePerBatch, lockCap)`.
+    ///         A locked batch reserves only the USDC backing `free * P0`, never the whole pot, and
+    ///         the lock cap never raises `overflowFree` or the boost. Use `previewBatchFor` to
+    ///         get the `expectedTotal` for a capped holder.
+    ///
+    /// @dev    NORMATIVE EXECUTION ORDER (story 033; mirrored in `docs/multi-token-nudge.md` §9, with
+    ///         the story-036 lock gate inside step 5 + 6 — see §10):
     ///          1. Validate inputs.             8. Pull the caller's payment (skip if paid == 0).
     ///          2. Resolve the payment path.    9. Paid mint loop (`mint`).
     ///          3. Flush ALL streams.          10. Revoke the minter allowance.
     ///          4. Bonus snapshot + floors.    11. Free mint loop (`mintFor`).
-    ///          5. Read the pot, check config. 12. Refund unspent budget.
-    ///          6. Maths + quotedBoost/total/  13. Emit `BatchMinted` (+ `TempDiscountApplied`
-    ///             maxPayment checks.              when the applied boost is non-zero).
+    ///          5. Read the pot, check config, 12. Refund unspent budget.
+    ///             then `lockGate.authorize`.  13. Emit `BatchMinted` (+ `TempDiscountApplied`
+    ///          6. Maths + quotedBoost/total/      when the applied boost is non-zero).
+    ///             maxPayment checks.
     ///          7. Reserve (effects).          14. Bonus payout of the step-4 snapshot.
     ///
     ///         Steps 8 – 12 ALWAYS run: the effective percent is at most 99, so `paid >= 1`
@@ -898,7 +907,8 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
     ///         makes an NFTMinterV2 pause or per-index `disabled` flag halt the batch, because
     ///         `mintFor` checks neither.
     ///
-    ///         ORDER IS LOAD-BEARING at six points, (a)–(f), each commented inline below.
+    ///         ORDER IS LOAD-BEARING at seven points, (a)–(g), each commented inline below or
+    ///         (for (g), the lock gate) in `_prepareBatch`.
     ///
     ///         **Reentrancy:** whitelisted tokens and the minter are external code this
     ///         function calls; `nonReentrant` removes the need to reason about interleaving.
@@ -972,6 +982,8 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
         // front-run caller (pot consumed, or grown past a step, or the overflow boost lowered)
         // reverts cleanly having paid nothing. `BoostNotAvailable` is checked inside
         // `_prepareBatch`, i.e. BEFORE `TotalMismatch`, so a lowered boost reports its own cause.
+        // The lock gate (story 036, ordering (g)) is consulted inside `_prepareBatch` too, after
+        // the pot read and BEFORE every one of these checks.
         _prepareBatch(c, quotedBoost);
         if (c.total != expectedTotal) revert BatchMint__TotalMismatch(c.total, expectedTotal);
         if (c.paidCost > maxPayment) revert BatchMint__MaxPaymentExceeded(c.paidCost, maxPayment);

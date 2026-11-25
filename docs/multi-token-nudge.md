@@ -5,6 +5,7 @@ Status: **implemented** — landed as the sibling contract `src/BatchNFTMinterMu
 array to an owner-managed whitelist in story 025). The deployed
 `src/BatchNFTMinter.sol` is frozen and unchanged.
 Successor: `src/BatchNFTMinterNudgeDiscount.sol` (story 033) — see §9.
+Successor to that: `src/BatchNFTMinterNudgeDiscountLockable.sol` (story 036) — see §10.
 Supersedes: the owner-set single `nudgePaymentToken` model in
 `src/BatchNFTMinter.sol` (which remains deployed and frozen; the new model
 lives in `src/BatchNFTMinterMultiToken.sol`), and the story-022
@@ -1051,3 +1052,95 @@ modelled values. That cutover must re-measure gas on a fork at the broadcast blo
 `batchDonationSize`, assert `boostDonationSafe()`, and set non-zero parameters in the deploy
 script; that gate lives in phStaging2, not here. `test/fork/BatchNFTMinterNudgeDiscountGas.t.sol`
 re-proves the cap's gas headroom on a fork when `RPC_MAINNET` is set.
+
+## 10. Successor: BatchNFTMinterNudgeDiscountLockable (story 036)
+
+`src/BatchNFTMinterNudgeDiscountLockable.sol` is a hand-maintained copy of
+`BatchNFTMinterNudgeDiscount` (§9) with one new capability: an owner-settable **step-lock gate**
+that lets one address reserve upcoming discount steps by burning protocol NFTs. The gate itself
+(`StepLockGate`, nft-staking:037) is a separate contract behind `src/interfaces/IStepLockGate.sol`.
+The design source is phase-2-staging `docs/NudgeLock/step-lock-plan.md` (§3.1–§3.3); deployment
+and cutover belong to phStaging2, not to this repo. `BatchNFTMinterNudgeDiscount` stays deployed
+and frozen and is not modified. Everything in §9 applies unchanged except as listed here.
+
+### 10.1 Deltas
+
+1. **`lockGate`** (`IStepLockGate`), set by `setLockGate(address)` (`onlyOwner`, emits
+   `LockGateSet(previous, current)`, callable while paused). `address(0)` means no lock: the gate
+   is not called, the lock cap is `type(uint256).max`, and the contract behaves exactly like its
+   predecessor. The five predecessor suites are copied as
+   `test/BatchNFTMinterNudgeDiscountLockable{,Boost,Buy,Stream,Invariant}.t.sol` and run with the
+   gate unset to prove that.
+2. **`authorize` inside `batchMint`.** In §9.5 steps 5 + 6, after the flush (step 3) and the pot
+   read, the minter computes the uncapped `potSteps = floor(potUSD / P0)` with the same PSM maths
+   and calls `cap = lockGate.authorize(msg.sender, potSteps)`. This is load-bearing ordering
+   **(g)**: the call comes before `NoDiscountAvailable`, `BoostNotAvailable`, `TotalMismatch`,
+   `MaxPaymentExceeded`, the step-7 reserve, the pull and every mint. A refusing gate (e.g.
+   `Locked(holder, reserved)`) reverts the whole batch with nothing moved, and the revert
+   propagates unwrapped. A batch that reverts later rolls the gate's own state change back with
+   it, so a holder's failed batch (including `free == 0`) leaves the lock intact.
+3. **The lock cap in the maths.** It is a separate input, not a replacement for `maxFreePerBatch`:
+
+   ```
+   potFree   = potUSD / P0                                           (uncapped)
+   overflow  = potFree > maxFreePerBatch ? potFree - maxFreePerBatch : 0   // lock cap NEVER feeds this
+   free      = min(potFree, maxFreePerBatch, lockCap)
+   reserved  = (free < potFree || lockCap != type(uint256).max)
+                 ? ceil(potUSDC * free * P0 / potUSD)                // mulDiv branch
+                 : potUSDC                                           // §9.4 whole-pot branch
+   ```
+
+   The boost derives from `overflow` only. With `lockCap == type(uint256).max` this is exactly
+   §9's maths. A lock cap of 0 gives `free == 0`, i.e. `NoDiscountAvailable`.
+4. **`potSteps()`**, an external view: the uncapped whole steps the next batch would hand the
+   gate. Like `previewBatch` it adds the un-flushed discount-token stream
+   (`NudgeStreamer.pendingStream(this, discountToken)`) to `balance - pendingBuyUSDC`, so a read
+   before the transaction equals the in-batch figure after the flush (pinned by
+   `test_Authorize_receivesMsgSender_andPostFlushPotSteps`). It is **not** capped by
+   `maxFreePerBatch`, so a reservation larger than the cap can still lapse. It returns 0 when not
+   computable (no discount token or PSM, no NFT minter, dispatcher index or dispatcher, or
+   `P0 == 0`). The gate uses it to test for a lapse outside a batch.
+5. **`previewBatchFor(address caller)`** returns `previewBatch()`'s seven fields computed with
+   the caller's cap from `lockGate.previewCap(caller, potSteps)` (no cap when the gate is unset),
+   plus a trailing `bool lockedOut`. When `lockedOut` is true the batch fields read zero; `potUSD`
+   and `nextStepUSDC` are still returned. `previewBatch()` keeps its predecessor ABI and stays
+   lock-unaware, so existing off-chain consumers are unaffected; a lock-aware UI uses
+   `previewBatchFor`. Because the lock cap never moves the overflow, `previewBoost().boost` is
+   still the `quotedBoost` to pass for a holder (its `reservedUSDC` is the unlocked figure).
+
+### 10.2 Holder-batch reservation (decision D3)
+
+A lock is live only while `potSteps <= reserved`, so in a live-lock batch the cap almost never cuts
+whole steps; it matters for the fractional remainder. Any batch with a lock cap therefore reserves
+only `free * P0`-worth of USDC, rounded up in the protocol's favour, never the whole pot. The
+fractional remainder (and anything above the cap) stays as ordinary, unreserved, rescuable pot for
+the next public batch, and is never counted as `overflowFree`. A public batch (cap
+`type(uint256).max`) reserves exactly as in §9.4.
+
+| Pot (USDC 6dp, P0 = 10e18) | lock cap | free | reserved | stays pot |
+|---|---|---|---|---|
+| 100e6 | none | 10 | 100e6 | 0 |
+| 105e6 | none | 10 | **105e6** (whole pot, §9.4) | 0 |
+| 105e6 | 50 (holder) | 10 | **100e6** | 5e6 |
+| 100e6 | 3 (holder) | 3 | 30e6 | 70e6, overflow 0 |
+| 150e6, `maxFreePerBatch` 5 | 3 (holder) | 3 | 30e6 | 120e6, overflow 10 (from the cap of 5 only) |
+
+### 10.3 Every batch calls the gate
+
+Once a gate is set, every batch, public or holder, makes one extra external call. That is how a
+lapsed lock ends and how the gate clears its "public batch required" flag without a keeper. The
+gate is an owner-set, trusted contract; `batchMint` stays `nonReentrant`, so a gate that calls
+back into `batchMint` reverts (`test_ReentrantGate_cannotReenterBatchMint`).
+
+### 10.4 The holder must call directly
+
+The gate matches the holder against `msg.sender` of `batchMint`. A holder who batch-mints through a
+helper contract (a router, a multicall wrapper or a smart wallet module that changes `msg.sender`)
+is not recognised and is refused like anyone else during a live lock. The UI must call the minter
+directly.
+
+### 10.5 Size
+
+Runtime size under phStaging2's build profile (solc 0.8.20, optimizer on, 10,000 runs, via_ir):
+20,617 bytes, against the EIP-170 limit of 24,576 (the predecessor measures 19,258 with the same
+command). This repo's own `foundry.toml` stays on legacy codegen with the optimizer off.
