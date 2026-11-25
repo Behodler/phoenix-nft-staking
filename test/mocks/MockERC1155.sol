@@ -31,6 +31,20 @@ contract MockERC1155 is IERC1155 {
         emit TransferSingle(msg.sender, address(0), to, id, amount);
     }
 
+    // ---- Burn (test helper, story 037) ----
+
+    /// @notice Burn `amount` of `id` from `from`. No approval check: the caller (e.g. a mock
+    ///         NFTMinterV2 `burn`) is responsible for its own authorisation, mirroring how
+    ///         NFTMinterV2 burns through the claim-NFT contract it owns.
+    function burn(address from, uint256 id, uint256 amount) external {
+        uint256 fromBalance = _balances[id][from];
+        require(fromBalance >= amount, "MockERC1155: burn exceeds balance");
+        unchecked {
+            _balances[id][from] = fromBalance - amount;
+        }
+        emit TransferSingle(msg.sender, from, address(0), id, amount);
+    }
+
     // ---- ERC1155 ----
 
     function balanceOf(address account, uint256 id) public view override returns (uint256) {
