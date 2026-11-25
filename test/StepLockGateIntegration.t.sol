@@ -1,0 +1,458 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {Vm} from "forge-std/Vm.sol";
+import {ITokenMinterV2} from "yield-claim-nft/interfaces/ITokenMinterV2.sol";
+import {INFTMinterV2} from "yield-claim-nft/interfaces/INFTMinterV2.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+
+import {BatchNFTMinterNudgeDiscountLockable} from "../src/BatchNFTMinterNudgeDiscountLockable.sol";
+import {NudgeStreamer} from "../src/NudgeStreamer.sol";
+import {StepLockGate} from "../src/StepLockGate.sol";
+import {IStepLockMinter} from "../src/interfaces/IStepLockMinter.sol";
+import {NudgeDiscountLockableFixture} from "./BatchNFTMinterNudgeDiscountLockable.t.sol";
+import {MockNFTMinterV2Burnable} from "./mocks/MockNFTMinterV2Burnable.sol";
+
+/// @title StepLockGate — integration with the REAL `BatchNFTMinterNudgeDiscountLockable` (story 037)
+///
+/// Wires the real gate to the real lockable minter (nft-staking:036) through
+/// `NudgeDiscountLockableFixture`, a burnable NFTMinterV2 mock (the gate is an authorised burner) and
+/// the real `NudgeStreamer` (the pot streams in with `vm.warp`). Covers the plan §3.3 bullets that
+/// involve a batch: lock-out and lapse, the holder's cap (never boost overflow), early mint,
+/// reverting holder batches, re-lock after lapse, view/in-batch `potSteps` agreement, bonus streams
+/// and `previewBatchFor`.
+contract StepLockGateIntegrationTest is NudgeDiscountLockableFixture {
+    event LockClaimed(address indexed holder, uint256 reserved, uint256 potSteps);
+    event LockLapsed(address indexed holder, uint256 reserved, uint256 potSteps);
+    event TempDiscountApplied(uint256 overflowFree, uint8 boost, uint8 effectivePercent);
+
+    uint256 internal constant P0_USDC = P0 / CONV; // 10 USDC per step
+    uint256 internal constant PROTOCOL_PRICE = 5e6; // USDC, 6 dp: below the 10 USDS step (D8 margin)
+    uint256 internal constant USDC_DURATION = 10 days;
+    uint256 internal constant BONUS_DURATION = 30 days;
+
+    StepLockGate internal gate;
+    MockNFTMinterV2Burnable internal burnable;
+    NudgeStreamer internal streamer;
+
+    address internal holder = makeAddr("holder");
+    address internal other = makeAddr("other");
+    address internal donor = makeAddr("donor");
+
+    function setUp() public override {
+        super.setUp();
+
+        // Swap the fixture's NFTMinterV2 mock for the burnable one, configured identically.
+        burnable = new MockNFTMinterV2Burnable();
+        burnable.setStakedToken(nft);
+        burnable.setConfig(IDX, P0, GROWTH_BPS);
+        burnable.setPrimeToken(IDX, address(usds));
+        burnable.setDispatcher(IDX, address(disp));
+        burnable.setAuthorizedMinter(address(batch), true);
+        for (uint256 id = 1; id <= 3; ++id) {
+            burnable.setConfig(id, PROTOCOL_PRICE, 2);
+        }
+        minter = burnable;
+
+        streamer = new NudgeStreamer(owner);
+
+        uint256[] memory accepted = new uint256[](3);
+        accepted[0] = 1;
+        accepted[1] = 2;
+        accepted[2] = 3;
+        gate =
+            new StepLockGate(owner, IStepLockMinter(address(batch)), INFTMinterV2(address(burnable)), accepted, 10, 10);
+        burnable.setAuthorizedBurner(address(gate), true);
+
+        vm.startPrank(owner);
+        batch.setTokenMinter(ITokenMinterV2(address(burnable)));
+        batch.setNudgeStreamer(address(streamer));
+        streamer.registerStream(address(batch), address(usdc), USDC_DURATION);
+        streamer.registerStream(address(batch), address(phUSD), BONUS_DURATION);
+        streamer.registerStream(address(batch), address(kendu), BONUS_DURATION);
+        batch.setLockGate(address(gate));
+        gate.setPauser(pauser);
+        gate.enable();
+        vm.stopPrank();
+
+        usdc.mint(donor, 1_000_000e6);
+        phUSD.mint(donor, 1_000_000e18);
+        kendu.mint(donor, 1_000_000e18);
+        vm.startPrank(donor);
+        usdc.approve(address(streamer), type(uint256).max);
+        phUSD.approve(address(streamer), type(uint256).max);
+        kendu.approve(address(streamer), type(uint256).max);
+        vm.stopPrank();
+
+        address[2] memory users = [holder, other];
+        for (uint256 i; i < users.length; ++i) {
+            usds.mint(users[i], CALLER_USDS);
+            vm.prank(users[i]);
+            usds.approve(address(batch), type(uint256).max);
+            for (uint256 id = 1; id <= 3; ++id) {
+                nft.mint(users[i], id, 10);
+            }
+        }
+    }
+
+    // ---- helpers ----
+
+    struct Preview {
+        uint256 free;
+        uint256 total;
+        uint256 paid;
+        uint256 paidCost;
+        uint256 owed;
+        uint256 potUSD;
+        uint256 nextStepUSDC;
+        bool lockedOut;
+    }
+
+    function _previewFor(address who) internal view returns (Preview memory p) {
+        (p.free, p.total, p.paid, p.paidCost, p.owed, p.potUSD, p.nextStepUSDC, p.lockedOut) =
+            batch.previewBatchFor(who);
+    }
+
+    function _batchAs(address who) internal returns (uint256 totalPaid, uint256 free, uint256 paid) {
+        Preview memory p = _previewFor(who);
+        (, uint8 boost,,) = batch.previewBoost();
+        vm.prank(who);
+        return batch.batchMint(p.total, boost, recipient, p.paidCost, _bonusTokens(), _zeros());
+    }
+
+    function _donate(address token, uint256 amount) internal {
+        vm.prank(donor);
+        streamer.collectNudge(address(batch), token, amount);
+    }
+
+    function _lock(address who, uint256 index, uint256 steps) internal {
+        vm.prank(who);
+        gate.lock(index, steps);
+    }
+
+    function _lockState() internal view returns (address h, uint256 reserved, bool live) {
+        return gate.lockInfo();
+    }
+
+    function _countTempDiscount(Vm.Log[] memory logs) internal view returns (uint256 n) {
+        bytes32 topic = TempDiscountApplied.selector;
+        for (uint256 i; i < logs.length; ++i) {
+            if (logs[i].emitter == address(batch) && logs[i].topics[0] == topic) n++;
+        }
+    }
+
+    // =====================================================================
+    // 1. Lock-out, then lapse: the public mints the whole pot
+    // =====================================================================
+
+    function test_NonHolderLockedOut_untilLapse_thenMintsWholePot() public {
+        _fundPot(2 * P0_USDC);
+        _lock(holder, 1, 3);
+        assertEq(nft.balanceOf(holder, 1), 7, "3 steps burn 3 of index 1 from the holder");
+        assertEq(nft.balanceOf(other, 1), 10, "third party untouched");
+
+        // potSteps 2 <= 3: locked out. The refusal comes from the gate before any value moves.
+        (, uint256 total,, uint256 paidCost,,,) = batch.previewBatch();
+        uint256 otherUsds = usds.balanceOf(other);
+        vm.prank(other);
+        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__Locked.selector, holder, 3));
+        batch.batchMint(total, 0, recipient, paidCost, _bonusTokens(), _zeros());
+
+        // Pot reaches reserved (3): still locked.
+        _fundPot(P0_USDC);
+        assertEq(batch.potSteps(), 3);
+        vm.prank(other);
+        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__Locked.selector, holder, 3));
+        batch.batchMint(total, 0, recipient, paidCost, _bonusTokens(), _zeros());
+
+        // Pot reaches reserved + 1 (4): lapsed. The public mints the WHOLE pot.
+        _fundPot(P0_USDC);
+        assertEq(batch.potSteps(), 4);
+        Preview memory p = _previewFor(other);
+        assertFalse(p.lockedOut);
+        assertEq(p.free, 4);
+        vm.expectEmit(address(gate));
+        emit LockLapsed(holder, 3, 4);
+        (uint256 totalPaid, uint256 free, uint256 paid) = _batchAs(other);
+        assertEq(free, 4, "whole pot minted free");
+        assertEq(nft.balanceOf(recipient, IDX), free + paid, "NFTs minted");
+        assertEq(usds.balanceOf(other), otherUsds - totalPaid);
+        assertEq(batch.pendingBuyUSDC(), 4 * P0_USDC, "whole pot reserved");
+        assertEq(batch.availablePotUSDC(), 0, "no pot left");
+        (address h,,) = _lockState();
+        assertEq(h, address(0), "lapse ended the recorded lock");
+        assertFalse(gate.publicBatchRequired());
+    }
+
+    // =====================================================================
+    // 2. Holder's batch capped at `reserved`; leftover is pot, not boost overflow
+    // =====================================================================
+
+    function test_HolderBatchCapped_leftoverStaysPot_notOverflow() public {
+        // A boost would apply to any pot past maxFreePerBatch; the lock cap must never feed it.
+        vm.startPrank(owner);
+        batch.setMaxFreePerBatch(5);
+        batch.setOverflowNFTsPerBoostPoint(1);
+        batch.setMaxBoost(10);
+        gate.setMaxReservedSteps(4);
+        vm.stopPrank();
+
+        _lock(holder, 2, 4);
+        // 3.5 steps: live (3 <= 4); the holder takes 3, half a step stays.
+        _fundPot(3 * P0_USDC + P0_USDC / 2);
+        Preview memory p = _previewFor(holder);
+        assertEq(p.free, 3);
+        (uint256 overflowFree, uint8 boost,,) = batch.previewBoost();
+        assertEq(overflowFree, 0, "no overflow");
+        assertEq(boost, 0);
+
+        vm.recordLogs();
+        vm.expectEmit(address(gate));
+        emit LockClaimed(holder, 4, 3);
+        (, uint256 free, uint256 paid) = _batchAs(holder);
+        assertEq(_countTempDiscount(vm.getRecordedLogs()), 0, "no TempDiscountApplied");
+        assertEq(free, 3);
+        assertEq(nft.balanceOf(recipient, IDX), free + paid);
+        assertEq(batch.pendingBuyUSDC(), 3 * P0_USDC, "only the USDC backing free * P0 reserved");
+        assertEq(batch.availablePotUSDC(), P0_USDC / 2, "fractional remainder stays pot");
+        assertTrue(gate.publicBatchRequired());
+    }
+
+    function test_HolderCapBindsAtReserved_potEqualsReserved() public {
+        _lock(holder, 1, 3);
+        _fundPot(3 * P0_USDC);
+        (, uint256 free,) = _batchAs(holder);
+        assertEq(free, 3, "never more than reserved");
+        assertEq(batch.availablePotUSDC(), 0);
+    }
+
+    // =====================================================================
+    // 3. Early mint forfeits undelivered steps
+    // =====================================================================
+
+    function test_HolderMintsEarly_smallerBatch_lockEnds() public {
+        _lock(holder, 1, 5);
+        _fundPot(2 * P0_USDC);
+        vm.expectEmit(address(gate));
+        emit LockClaimed(holder, 5, 2);
+        (, uint256 free,) = _batchAs(holder);
+        assertEq(free, 2, "pot-forced smaller batch");
+        (address h,,) = _lockState();
+        assertEq(h, address(0), "lock ended");
+
+        // The undelivered steps are forfeit: the next pot is public (after the gap rule clears).
+        // The paid mints raised P0 by 1 bp each, so fund 3.5 steps' USDC for 3 whole steps.
+        _fundPot(3 * P0_USDC + P0_USDC / 2);
+        assertFalse(_previewFor(other).lockedOut);
+        (, free,) = _batchAs(other);
+        assertEq(free, 3);
+    }
+
+    // =====================================================================
+    // 4. A reverting holder batch leaves the lock intact
+    // =====================================================================
+
+    function test_HolderBatch_potBelowOneStep_revertsNoDiscount_lockSurvives() public {
+        _lock(holder, 1, 3);
+        _fundPot(P0_USDC / 2);
+        assertEq(batch.potSteps(), 0);
+        vm.prank(holder);
+        vm.expectRevert(BatchNFTMinterNudgeDiscountLockable.BatchMint__NoDiscountAvailable.selector);
+        batch.batchMint(1, 0, recipient, type(uint256).max, _bonusTokens(), _zeros());
+        (address h, uint256 reserved, bool live) = _lockState();
+        assertEq(h, holder, "lock survives");
+        assertEq(reserved, 3);
+        assertTrue(live);
+        assertFalse(gate.publicBatchRequired());
+    }
+
+    function test_HolderBatch_totalMismatch_lockSurvives() public {
+        _lock(holder, 1, 3);
+        _fundPot(2 * P0_USDC);
+        Preview memory p = _previewFor(holder);
+        vm.prank(holder);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                BatchNFTMinterNudgeDiscountLockable.BatchMint__TotalMismatch.selector, p.total, p.total + 1
+            )
+        );
+        batch.batchMint(p.total + 1, 0, recipient, p.paidCost, _bonusTokens(), _zeros());
+        (address h, uint256 reserved,) = _lockState();
+        assertEq(h, holder, "lock survives");
+        assertEq(reserved, 3);
+        assertFalse(gate.publicBatchRequired());
+
+        // And the holder can still claim afterwards.
+        (, uint256 free,) = _batchAs(holder);
+        assertEq(free, 2);
+    }
+
+    // =====================================================================
+    // 5. Re-lock after a lapse, and after a claim (gap rule D2)
+    // =====================================================================
+
+    function test_LockOnLapsedLock_blockedUntilPublicBatch_thenNewHolder() public {
+        _lock(holder, 1, 2);
+        _fundPot(3 * P0_USDC); // lapsed (3 > 2), still recorded
+        vm.prank(other);
+        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__LockRecorded.selector, holder));
+        gate.lock(1, 5);
+
+        // A public batch ends it (the former holder could too, D2; here a third party does).
+        address third = makeAddr("third");
+        usds.mint(third, CALLER_USDS);
+        vm.prank(third);
+        usds.approve(address(batch), type(uint256).max);
+        vm.expectEmit(address(gate));
+        emit LockLapsed(holder, 2, 3);
+        _batchAs(third);
+
+        _lock(other, 3, 2);
+        (address h, uint256 reserved, bool live) = _lockState();
+        assertEq(h, other, "caller became the new holder");
+        assertEq(reserved, 2);
+        assertTrue(live);
+        assertEq(nft.balanceOf(other, 3), 8);
+    }
+
+    function test_GapRule_afterClaim_newLockNeedsPublicBatch() public {
+        _lock(holder, 1, 2);
+        _fundPot(2 * P0_USDC);
+        _batchAs(holder);
+        vm.prank(other);
+        vm.expectRevert(StepLockGate.StepLock__PublicBatchRequired.selector);
+        gate.lock(1, 1);
+
+        _fundPot(P0_USDC + P0_USDC / 2); // P0 grew 1 bp per paid mint: 1.5 steps' USDC for 1 step
+        _batchAs(other); // public batch
+        assertFalse(gate.publicBatchRequired());
+        _lock(other, 1, 1);
+        (address h,,) = _lockState();
+        assertEq(h, other);
+    }
+
+    // =====================================================================
+    // 6. View `potSteps()` (used by lock) agrees with the in-batch figure across a warp
+    // =====================================================================
+
+    function test_PotStepsView_agreesWithInBatchFigure_unflushedStream() public {
+        // 100 USDC streams over 10 days: 1 step per day, nothing flushed until a batch.
+        _donate(address(usdc), 100 * P0_USDC / 10);
+        vm.warp(block.timestamp + 2 days + 1 hours);
+        assertEq(usdc.balanceOf(address(batch)), 0, "nothing flushed yet");
+        uint256 viewSteps = batch.potSteps();
+        assertEq(viewSteps, 2);
+
+        // Lock exactly at the view figure: live at birth (lock() reads the same view).
+        _lock(holder, 1, viewSteps);
+
+        // Same block: the in-batch figure equals the view, so the public is locked out.
+        (, uint256 total,, uint256 paidCost,,,) = batch.previewBatch();
+        vm.prank(other);
+        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__Locked.selector, holder, viewSteps));
+        batch.batchMint(total, 0, recipient, paidCost, _bonusTokens(), _zeros());
+
+        // Warp until the un-flushed view reads reserved + 1; the in-batch figure must agree.
+        vm.warp(block.timestamp + 1 days);
+        uint256 viewLater = batch.potSteps();
+        assertEq(viewLater, 3);
+        vm.expectEmit(address(gate));
+        emit LockLapsed(holder, viewSteps, viewLater);
+        (, uint256 free,) = _batchAs(other);
+        assertEq(free, viewLater, "in-batch potSteps == view");
+    }
+
+    function test_Lock_bornLapsedAgainstUnflushedStream_reverts() public {
+        _donate(address(usdc), 10 * P0_USDC);
+        vm.warp(block.timestamp + 5 days + 1 hours); // just over 5 steps accrued, un-flushed
+        assertEq(batch.potSteps(), 5);
+        vm.prank(holder);
+        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__WouldBeLapsed.selector, 5, 4));
+        gate.lock(1, 4);
+        _lock(holder, 1, 5);
+    }
+
+    // =====================================================================
+    // 7. The holder's batch collects the full bonus streams accrued during the lock
+    // =====================================================================
+
+    function test_HolderBatch_collectsFullBonusStreams() public {
+        _lock(holder, 1, 3);
+        // 3.5 steps over 10 days (stream accrual floors): 3 whole steps, still live at 3 reserved.
+        _donate(address(usdc), 3 * P0_USDC + P0_USDC / 2);
+        _donate(address(phUSD), 300e18); // over 30 days
+        _donate(address(kendu), 600e18);
+        vm.warp(block.timestamp + 10 days);
+
+        uint256 phExpected =
+            IERC20(address(phUSD)).balanceOf(address(batch)) + streamer.pendingStream(address(batch), address(phUSD));
+        uint256 kExpected = kendu.balanceOf(address(batch)) + streamer.pendingStream(address(batch), address(kendu));
+        assertGt(phExpected, 0);
+        assertGt(kExpected, 0);
+        uint256 phBefore = IERC20(address(phUSD)).balanceOf(recipient);
+
+        (, uint256 free,) = _batchAs(holder);
+        assertEq(free, 3);
+        assertEq(IERC20(address(phUSD)).balanceOf(recipient) - phBefore, phExpected, "full phUSD stream");
+        assertEq(kendu.balanceOf(recipient), kExpected, "full Kendu stream");
+    }
+
+    // =====================================================================
+    // 8. previewBatchFor matches outcomes and lockedOut
+    // =====================================================================
+
+    function test_PreviewBatchFor_matchesOutcomes() public {
+        _lock(holder, 1, 4);
+        _fundPot(2 * P0_USDC + P0_USDC / 2);
+
+        Preview memory po = _previewFor(other);
+        assertTrue(po.lockedOut, "other locked out");
+        assertEq(po.free, 0);
+        assertEq(po.total, 0);
+        assertGt(po.potUSD, 0, "pot still reported");
+
+        Preview memory ph = _previewFor(holder);
+        assertFalse(ph.lockedOut);
+        assertEq(ph.free, 2);
+
+        uint256 before = usds.balanceOf(holder);
+        (uint256 totalPaid, uint256 free, uint256 paid) = _batchAs(holder);
+        assertEq(free, ph.free);
+        assertEq(free + paid, ph.total);
+        assertEq(paid, ph.paid);
+        assertEq(totalPaid, ph.paidCost, "exact cost");
+        assertEq(before - usds.balanceOf(holder), ph.paidCost);
+
+        // After the claim there is no live lock: nobody is locked out.
+        _fundPot(P0_USDC);
+        po = _previewFor(other);
+        assertFalse(po.lockedOut);
+        (, free,) = _batchAs(other);
+        assertEq(free, po.free);
+    }
+
+    // =====================================================================
+    // 9. Admin levers against the real minter
+    // =====================================================================
+
+    function test_GatePausedOrDisabled_minterStillBatches_holderStillClaims() public {
+        _lock(holder, 1, 3);
+        _fundPot(2 * P0_USDC);
+        vm.prank(pauser);
+        gate.pause();
+        vm.prank(owner);
+        gate.disable();
+        assertTrue(_previewFor(other).lockedOut, "lock still enforced");
+        (, uint256 free,) = _batchAs(holder);
+        assertEq(free, 2);
+    }
+
+    function test_ClearLock_unblocksPublic() public {
+        _lock(holder, 1, 3);
+        _fundPot(2 * P0_USDC);
+        vm.prank(owner);
+        gate.clearLock();
+        (, uint256 free,) = _batchAs(other);
+        assertEq(free, 2);
+    }
+}
