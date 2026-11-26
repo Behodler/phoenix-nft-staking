@@ -15,6 +15,7 @@ import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {IPausable} from "pauser/interfaces/IPausable.sol";
 import {INudgeStreamer} from "./INudgeStreamer.sol";
+import {INudgeStreamerV2} from "./INudgeStreamerV2.sol";
 import {ISkyPSM} from "./interfaces/ISkyPSM.sol";
 import {IPhusdBurnable} from "./interfaces/IPhusdBurnable.sol";
 import {IMintDebtRatio} from "./interfaces/IMintDebtRatio.sol";
@@ -29,8 +30,11 @@ import {IStepLockGate} from "./interfaces/IStepLockGate.sol";
 ///         else) or cap the batch's free NFTs (`free = min(potFree, maxFreePerBatch, lockCap)`).
 ///         The lock cap NEVER feeds `overflowFree` or the boost, and any capped or holder batch
 ///         reserves only the USDC backing `free * P0`. New views: `potSteps()` (uncapped whole
-///         steps, stream accrual included, exactly as the in-batch flush sees them) and
-///         `previewBatchFor(caller)`. With `lockGate == address(0)` this contract behaves exactly
+///         METERED steps, stream accrual included, exactly as the in-batch flush and credit see
+///         them) and `previewBatchFor(caller)`. Story 038 (audit run 29 H-01): the gate decides
+///         lapse from the METERED pot `min(streamedPotUSDC, pot)`, credited from
+///         `NudgeStreamerV2.totalStreamed`, so `nudgeStreamer` must be a V2 streamer (or unset);
+///         payouts still use the raw pot. With `lockGate == address(0)` this contract behaves exactly
 ///         like its predecessor. See `docs/multi-token-nudge.md` §10 and phase-2-staging
 ///         `docs/NudgeLock/step-lock-plan.md` §3.2.
 ///
@@ -134,6 +138,8 @@ import {IStepLockGate} from "./interfaces/IStepLockGate.sol";
 ///      **Two balances share one USDC holding.** The reserve (`pendingBuyUSDC`) and the live
 ///      pot are both `discountToken.balanceOf(this)`. Every pot read subtracts the reserve;
 ///      `rescueERC20` cannot take reserved USDC; reserved USDC leaves only via `buyAndBurn`.
+///      A third figure, `streamedPotUSDC` (story 038), is the METERED part of the live pot: the
+///      lock gate's lapse test reads only it (capped by the pot), never the raw balance.
 ///
 ///      **phUSD is both a bonus token and the buy output.** Buy output is measured by a
 ///      narrow balance delta bracketed around the swap, never by an absolute balance.
@@ -250,6 +256,15 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
     ///         exactly the predecessor's.
     IStepLockGate public lockGate;
 
+    /// @notice METERED pot (story 038, audit run 29 H-01 `pns29h1`): discount-token inflow
+    ///         delivered by the `NudgeStreamerV2` linear release, net of saturating debits
+    ///         (batch reserves and discount-token rescues, metered USDC spent first). The lock
+    ///         gate's lapse test uses `min(streamedPotUSDC, pot)`, so a direct transfer can fund a
+    ///         batch but never advance a lapse. Always `<= availablePotUSDC()`.
+    uint256 public streamedPotUSDC;
+    /// @dev Last-seen `INudgeStreamerV2(nudgeStreamer).totalStreamed(this, discountToken)`.
+    uint256 private _streamedCheckpoint;
+
     /// @dev Per-batch working set, held in MEMORY: `batchMint` sits at the legacy code
     ///      generator's stack limit (via_ir stays off — tests rely on `vm.warp`).
     struct BatchCtx {
@@ -272,7 +287,7 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
         uint256 effectivePercent; // min(discountPercent + boost, MAX_DISCOUNT_PERCENT)
         uint256 reservedUSDC; //     pot USDC this batch reserves (<= potUSDC)
         // story 036 step lock.
-        uint256 potSteps; //         uncapped whole steps, floor(potUSD / P0); what the gate sees
+        uint256 potSteps; //         uncapped METERED whole steps (story 038); what the gate sees
     }
 
     /// @dev Owner parameters for the shared maths, passed into the `pure` `_computeBatch` so the
@@ -458,8 +473,21 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
         return _nudgeTokenIndex[token] != 0;
     }
 
-    /// @notice Owner-gated update of the optional nudge streamer.
+    /// @notice Owner-gated update of the optional nudge streamer. Must be a `NudgeStreamerV2`
+    ///         (it is probed for `totalStreamed`, so a V1 streamer reverts HERE rather than inside
+    ///         every `batchMint`), or `address(0)` (streams off).
+    /// @dev    Story 038: settles already counted by the OLD streamer are credited first, then the
+    ///         checkpoint moves to the new streamer's current `totalStreamed` WITHOUT crediting
+    ///         that jump (it was never delivered to this pot by the new streamer). With no
+    ///         streamer the metered pot only shrinks, so a live lock can no longer lapse naturally;
+    ///         the owner's `StepLockGate.clearLock()` is the exit.
     function setNudgeStreamer(address newStreamer) external onlyOwner {
+        _creditStreamed();
+        uint256 t;
+        if (newStreamer != address(0)) {
+            t = INudgeStreamerV2(newStreamer).totalStreamed(address(this), address(discountToken));
+        }
+        _streamedCheckpoint = t;
         emit NudgeStreamerChanged(nudgeStreamer, newStreamer);
         nudgeStreamer = newStreamer;
     }
@@ -523,6 +551,9 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
         if (address(token) == address(discountToken) && address(token) != address(0)) {
             uint256 unreserved = token.balanceOf(address(this)) - pendingBuyUSDC;
             if (amount > unreserved) revert Rescue__ReservedFunds(amount, unreserved);
+            // Story 038: count any settle not yet credited, then spend the metered pot first.
+            _creditStreamed();
+            _debitStreamed(amount);
         }
         token.safeTransfer(to, amount);
         emit Rescued(address(token), to, amount);
@@ -542,6 +573,11 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
             revert BatchMint__DiscountTokenNotWhitelisted(token);
         }
         discountToken = IERC20(token);
+        // Story 038: the metered pot is per token. Reset it and re-checkpoint to the new token.
+        streamedPotUSDC = 0;
+        address streamer = nudgeStreamer;
+        _streamedCheckpoint =
+            streamer == address(0) ? 0 : INudgeStreamerV2(streamer).totalStreamed(address(this), token);
         emit DiscountTokenSet(token);
     }
 
@@ -735,11 +771,13 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
         }
     }
 
-    /// @notice Uncapped whole discount steps in the pot: `floor(potUSD / P0)` (story 036).
+    /// @notice Uncapped whole METERED discount steps in the pot (story 036, metered by story 038).
     /// @dev    Computed exactly as `batchMint` computes the `potSteps` it hands the lock gate after
-    ///         its stream flush: the live pot (`balance - pendingBuyUSDC`) PLUS the un-flushed
-    ///         discount-token stream, converted with the PSM's own sell maths (`tin` included) and
-    ///         divided by the current `configs(dispatcherIndex).price`. NOT capped by
+    ///         its stream flush and metered credit: `min(metered, pot)` where `pot` is the live pot
+    ///         (`balance - pendingBuyUSDC`) PLUS the un-flushed discount-token stream and `metered`
+    ///         is `streamedPotUSDC` plus the not-yet-credited `totalStreamed` delta plus the same
+    ///         un-flushed stream. A direct transfer never raises it. Converted with the PSM's own
+    ///         sell maths (`tin` included) and divided by the current `configs(dispatcherIndex).price`. NOT capped by
     ///         `maxFreePerBatch`, so a large reservation can still lapse. The gate uses it to test
     ///         for a lapse outside a batch (`lock()`). Returns 0 when not computable: no discount
     ///         token or PSM, no NFT minter, dispatcher index or dispatcher, or `P0 == 0`.
@@ -748,7 +786,7 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
         if (conv == 0 || c.p0 == 0) return 0;
         (address dispatcher,,,) = INFTMinterV2(address(tokenMinter)).configs(dispatcherIndex);
         if (dispatcher == address(0)) return 0;
-        return _netUSD(c.potUSDC, conv, tin) / c.p0;
+        return _lapseStepsView(c, conv, tin);
     }
 
     /// @notice `previewBatch` for a specific `caller`, through the lock gate (story 036).
@@ -840,7 +878,7 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
     }
 
     /// @dev `previewBatchFor` body (story 036): `_preview` with the caller's lock cap from
-    ///      `lockGate.previewCap`, fed the same uncapped `potSteps` `potSteps()` reports.
+    ///      `lockGate.previewCap`, fed the same METERED `potSteps` `potSteps()` reports (story 038).
     function _previewFor(address caller)
         private
         view
@@ -854,8 +892,7 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
         BatchParams memory q = _params(0, true);
         IStepLockGate gate = lockGate;
         if (address(gate) != address(0)) {
-            uint256 steps = c.p0 == 0 ? 0 : _netUSD(c.potUSDC, conv, tin) / c.p0;
-            (q.lockCap, lockedOut) = gate.previewCap(caller, steps);
+            (q.lockCap, lockedOut) = gate.previewCap(caller, _lapseStepsView(c, conv, tin));
         }
         _computeBatch(c, conv, tin, ratio, q);
         nextStepUSDC = _nextStepUSDC(c.potUSDC, c.potUSD, c.p0, conv, tin);
@@ -962,6 +999,10 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
         // includes the accrued USDC stream and the batch size reflects it. It also comes before
         // the bonus snapshot, so accrued bonus streams are counted for this batch.
         _flushStreams();
+        // Story 038: credit the metered pot with everything the streamer has settled to this
+        // contract since the last checkpoint (this flush, a third-party `collectNudge` settle,
+        // an owner `registerStream` settle alike), BEFORE the pot read and the lock gate.
+        _creditStreamed();
 
         // --- 4. Bonus order check + snapshot + per-token floors. ---
         //
@@ -996,6 +1037,8 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
         // CAPPED reserve is taken: past `maxFreePerBatch` the remainder stays unreserved pot.
         pendingBuyUSDC += c.reservedUSDC;
         pendingStakerPhUSD += c.owed;
+        // Story 038: saturating debit, metered pot spent first (lapse can only come later).
+        _debitStreamed(c.reservedUSDC);
 
         // --- 8 – 12. Pull, paid loop, revoke, free loop, refund. ---
         //
@@ -1096,6 +1139,39 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
         }
     }
 
+    /// @dev Story 038: add the streamer's `totalStreamed(this, discountToken)` delta since the
+    ///      last checkpoint to the metered pot. No-op with no streamer or no discount token.
+    function _creditStreamed() private {
+        address streamer = nudgeStreamer;
+        address dt = address(discountToken);
+        if (streamer == address(0) || dt == address(0)) return;
+        uint256 t = INudgeStreamerV2(streamer).totalStreamed(address(this), dt);
+        streamedPotUSDC += t - _streamedCheckpoint;
+        _streamedCheckpoint = t;
+    }
+
+    /// @dev Story 038: saturating debit of the metered pot (metered USDC is spent first).
+    function _debitStreamed(uint256 amount) private {
+        uint256 m = streamedPotUSDC;
+        streamedPotUSDC = m > amount ? m - amount : 0;
+    }
+
+    /// @dev Story 038: the METERED whole steps a `batchMint` right now would hand the gate.
+    ///      `c.potUSDC` is the `_previewInputs` raw pot PLUS the un-flushed stream; the metered
+    ///      figure adds the not-yet-credited settles and the same un-flushed stream to
+    ///      `streamedPotUSDC`, so it matches the in-batch credit exactly.
+    function _lapseStepsView(BatchCtx memory c, uint256 conv, uint256 tin) private view returns (uint256) {
+        if (c.p0 == 0) return 0;
+        uint256 metered = streamedPotUSDC;
+        address streamer = nudgeStreamer;
+        if (streamer != address(0)) {
+            address dt = address(discountToken);
+            metered += INudgeStreamerV2(streamer).totalStreamed(address(this), dt) - _streamedCheckpoint
+                + INudgeStreamerV2(streamer).pendingStream(address(this), dt);
+        }
+        return _netUSD(Math.min(metered, c.potUSDC), conv, tin) / c.p0;
+    }
+
     /// @dev Number of bonus tokens: the whitelist minus the discount token (which, when set,
     ///      is always whitelisted — `setDiscountToken` requires it and unwhitelisting it reverts).
     function _bonusCount() private view returns (uint256) {
@@ -1173,16 +1249,20 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
         uint256 tin = _psm.tin();
 
         // ORDER IS LOAD-BEARING (g) — story 036: the lock gate is consulted HERE, after the flush
-        // (step 3) and the pot read above, with the same uncapped `potSteps` the maths below uses
-        // (so the gate and the batch can never disagree about a lapse), and BEFORE the
+        // and metered credit (step 3) and the pot read above, and BEFORE the
         // `NoDiscountAvailable` / `BoostNotAvailable` / `TotalMismatch` / `MaxPaymentExceeded`
         // checks, the step-7 reserve, the pull and every mint. A refusal therefore reverts the
         // batch with nothing moved, and any later revert in the batch rolls the gate's own state
         // change back (a holder's failed batch leaves the lock intact). The holder is
         // `msg.sender`: a helper contract calling on a holder's behalf is not recognised.
+        //
+        // Story 038 (audit run 29 H-01): the gate sees the METERED pot, `min(streamedPotUSDC,
+        // potUSDC)`, NOT the raw pot. The batch maths below still pay from the RAW `c.potUSDC`,
+        // so a direct transfer funds batches but can never lapse someone else's lock. The
+        // `potSteps()` view and `previewBatchFor` report exactly this figure.
         IStepLockGate gate = lockGate;
         if (address(gate) != address(0)) {
-            c.potSteps = c.p0 == 0 ? 0 : _netUSD(c.potUSDC, conv, tin) / c.p0;
+            c.potSteps = c.p0 == 0 ? 0 : _netUSD(Math.min(streamedPotUSDC, c.potUSDC), conv, tin) / c.p0;
             q.lockCap = gate.authorize(msg.sender, c.potSteps);
         }
 

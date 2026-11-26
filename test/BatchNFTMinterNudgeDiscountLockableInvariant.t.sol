@@ -5,6 +5,11 @@ pragma solidity ^0.8.20;
 // lockable successor with `lockGate` UNSET, proving `lockGate == address(0)` is equivalent to the
 // predecessor. Keep it in substance identical to the original; gate behaviour lives in
 // `BatchNFTMinterNudgeDiscountLockableGate.t.sol`.
+//
+// Story 038 additions (the only deliberate divergence from the original): the metered-pot
+// invariant `invariant_StreamedPotNeverExceedsPot` (`streamedPotUSDC <= availablePotUSDC()`),
+// a third-party 1-wei `collectNudge` settle action, and a sticky check that `buyAndBurn` never
+// moves `streamedPotUSDC`. The metered pot is maintained whether or not a gate is set.
 
 import {Test} from "forge-std/Test.sol";
 import {StdInvariant} from "forge-std/StdInvariant.sol";
@@ -12,7 +17,7 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {INFTMinterV2} from "yield-claim-nft/interfaces/INFTMinterV2.sol";
 
 import {BatchNFTMinterNudgeDiscountLockable} from "../src/BatchNFTMinterNudgeDiscountLockable.sol";
-import {NudgeStreamer} from "../src/NudgeStreamer.sol";
+import {NudgeStreamerV2} from "../src/NudgeStreamerV2.sol";
 import {NudgeDiscountLockableFixture} from "./BatchNFTMinterNudgeDiscountLockable.t.sol";
 import {MockERC20} from "./mocks/MockERC20.sol";
 import {MockUSDC} from "./mocks/MockUSDC.sol";
@@ -32,7 +37,7 @@ import {MockUniV2AmmRouter} from "./mocks/MockUniV2Amm.sol";
 ///         recorded in sticky booleans so a later good call cannot mask an earlier bad one.
 contract NudgeDiscountLockableHandler is Test {
     BatchNFTMinterNudgeDiscountLockable public batch;
-    NudgeStreamer public streamer;
+    NudgeStreamerV2 public streamer;
     MockUSDC public usdc;
     MockERC20 public usds;
     MockBurnablePhUSD public phUSD;
@@ -69,10 +74,12 @@ contract NudgeDiscountLockableHandler is Test {
     /// @dev audit-27: every successful batch had `1 <= paid`, `free <= cap`, and reserved at
     ///      most the live pot.
     bool public capAndPaidHeld = true;
+    /// @dev story 038: `buyAndBurn` spends the reserve only, so it never moves the metered pot.
+    bool public buyLeftStreamedPot = true;
 
     constructor(
         BatchNFTMinterNudgeDiscountLockable batch_,
-        NudgeStreamer streamer_,
+        NudgeStreamerV2 streamer_,
         MockUSDC usdc_,
         MockERC20 usds_,
         MockBurnablePhUSD phUSD_,
@@ -116,6 +123,18 @@ contract NudgeDiscountLockableHandler is Test {
         vm.prank(donor);
         streamer.collectNudge(address(batch), address(usdc), amount);
         vm.warp(block.timestamp + warpBy);
+    }
+
+    /// @dev story 038: a third party settles the accrued stream TO the minter with a 1-wei
+    ///      `collectNudge`, outside any `batchMint`. The settle must still be metered.
+    function thirdPartySettle(uint256 warpBy) external {
+        calls++;
+        vm.warp(block.timestamp + bound(warpBy, 0, 2 days));
+        usdc.mint(whale, 1);
+        vm.startPrank(whale);
+        usdc.approve(address(streamer), 1);
+        streamer.collectNudge(address(batch), address(usdc), 1);
+        vm.stopPrank();
     }
 
     // ---------------------------------------------------------------- owner knobs
@@ -297,6 +316,7 @@ contract NudgeDiscountLockableHandler is Test {
         uint256 stakerBefore = phUSD.balanceOf(batch.nftStaker());
         uint256 supplyBefore = phUSD.totalSupply();
         uint256 heldBefore = phUSD.balanceOf(address(batch));
+        uint256 streamedBefore = batch.streamedPotUSDC();
 
         vm.prank(buyer);
         try batch.buyAndBurn(usdcIn, 1, block.timestamp) returns (uint256 out, uint256 toStaker, uint256 burned) {
@@ -307,6 +327,7 @@ contract NudgeDiscountLockableHandler is Test {
                 out != toStaker + burned || phUSD.balanceOf(batch.nftStaker()) - stakerBefore != toStaker
                     || supplyBefore - phUSD.totalSupply() != burned || phUSD.balanceOf(address(batch)) != heldBefore
             ) buySplitHeld = false;
+            if (batch.streamedPotUSDC() != streamedBefore) buyLeftStreamedPot = false;
             if (burned > 0) buysWithBurn++;
             if (out < owedBefore) rallyCarryForwards++;
         } catch {
@@ -320,11 +341,11 @@ contract NudgeDiscountLockableHandler is Test {
 /// forge-config: default.invariant.depth = 850
 contract BatchNFTMinterNudgeDiscountLockableInvariantTest is StdInvariant, NudgeDiscountLockableFixture {
     NudgeDiscountLockableHandler internal handler;
-    NudgeStreamer internal streamer;
+    NudgeStreamerV2 internal streamer;
 
     function setUp() public override {
         super.setUp();
-        streamer = new NudgeStreamer(owner);
+        streamer = new NudgeStreamerV2(owner);
         vm.startPrank(owner);
         batch.setNudgeStreamer(address(streamer));
         streamer.registerStream(address(batch), address(usdc), 10 days);
@@ -335,7 +356,7 @@ contract BatchNFTMinterNudgeDiscountLockableInvariantTest is StdInvariant, Nudge
 
         handler = new NudgeDiscountLockableHandler(batch, streamer, usdc, usds, phUSD, psm, sUSDS, router, owner, buyer);
 
-        bytes4[] memory selectors = new bytes4[](13);
+        bytes4[] memory selectors = new bytes4[](14);
         selectors[0] = NudgeDiscountLockableHandler.topUpDirect.selector;
         selectors[1] = NudgeDiscountLockableHandler.topUpStreamed.selector;
         selectors[2] = NudgeDiscountLockableHandler.setDiscountPercent.selector;
@@ -349,6 +370,7 @@ contract BatchNFTMinterNudgeDiscountLockableInvariantTest is StdInvariant, Nudge
         selectors[10] = NudgeDiscountLockableHandler.setMaxBoost.selector;
         selectors[11] = NudgeDiscountLockableHandler.rescueUnreserved.selector;
         selectors[12] = NudgeDiscountLockableHandler.overflowBatch.selector;
+        selectors[13] = NudgeDiscountLockableHandler.thirdPartySettle.selector;
         targetSelector(FuzzSelector({addr: address(handler), selectors: selectors}));
         targetContract(address(handler));
     }
@@ -382,6 +404,17 @@ contract BatchNFTMinterNudgeDiscountLockableInvariantTest is StdInvariant, Nudge
     /// @dev audit-27: `paid >= 1`, `free <= cap`, reserve <= live pot and == the preview's reserve.
     function invariant_CapAndPaidFloor() public view {
         assertTrue(handler.capAndPaidHeld(), "paid == 0, free > cap, or reserve exceeded the pot / preview");
+    }
+
+    /// @dev Story 038 (audit run 29 H-01): the metered pot never exceeds the live pot, under
+    ///      streamed and direct top-ups, third-party settles, batches, rescues and buys.
+    function invariant_StreamedPotNeverExceedsPot() public view {
+        assertLe(batch.streamedPotUSDC(), batch.availablePotUSDC(), "metered pot > live pot");
+    }
+
+    /// @dev Story 038: `buyAndBurn` leaves the metered pot unchanged.
+    function invariant_BuyLeavesStreamedPot() public view {
+        assertTrue(handler.buyLeftStreamedPot(), "buyAndBurn moved streamedPotUSDC");
     }
 
     function afterInvariant() public view {

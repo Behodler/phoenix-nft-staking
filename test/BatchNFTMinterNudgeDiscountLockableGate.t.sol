@@ -8,6 +8,7 @@ import {ITokenMinterV2} from "yield-claim-nft/interfaces/ITokenMinterV2.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 import {BatchNFTMinterNudgeDiscountLockable} from "../src/BatchNFTMinterNudgeDiscountLockable.sol";
+import {NudgeStreamerV2} from "../src/NudgeStreamerV2.sol";
 import {NudgeStreamer} from "../src/NudgeStreamer.sol";
 import {ISkyPSM} from "../src/interfaces/ISkyPSM.sol";
 import {NudgeDiscountLockableFixture} from "./BatchNFTMinterNudgeDiscountLockable.t.sol";
@@ -24,6 +25,8 @@ import {MockStepLockGate} from "./mocks/MockStepLockGate.sol";
 /// - The lock cap limits `free` but NEVER feeds `overflowFree` or the boost.
 /// - Any capped or holder batch reserves only `ceil(potUSDC * free * P0 / potUSD)` (decision D3).
 /// - `potSteps()` (read before the tx) equals the in-batch `potSteps`, and is uncapped.
+/// - Story 038: `potSteps` is METERED (`min(streamedPotUSDC, pot)`); the metered-pot accounting
+///   (credit, saturating debits, setter resets, V2 probe) is pinned in section 8.
 /// - A batch that reverts after the gate call rolls the gate's state back (lock-intact guarantee).
 /// - `previewBatchFor(caller)` matches `batchMint` and reports `lockedOut`.
 contract BatchNFTMinterNudgeDiscountLockableGateTest is NudgeDiscountLockableFixture {
@@ -323,7 +326,7 @@ contract BatchNFTMinterNudgeDiscountLockableGateTest is NudgeDiscountLockableFix
     // =====================================================================
 
     function test_Authorize_receivesMsgSender_andPostFlushPotSteps() public {
-        NudgeStreamer streamer = _streamSetup(100 * P0_USDC);
+        NudgeStreamerV2 streamer = _streamSetup(100 * P0_USDC);
         _cfg(5, 3, 0);
         _setGate();
         vm.warp(block.timestamp + 5 days);
@@ -342,7 +345,8 @@ contract BatchNFTMinterNudgeDiscountLockableGateTest is NudgeDiscountLockableFix
 
     function test_PotSteps_uncapped_andWithTin() public {
         _cfg(5, 3, 0);
-        _fundPot(15 * P0_USDC);
+        // Story 038: `potSteps` is METERED. Fund through the streamer and let it stream out.
+        _streamPot(15 * P0_USDC);
         assertEq(batch.potSteps(), 15, "uncapped: 15 > maxFreePerBatch 5");
 
         psm.setTin(0.01e18); // 15 steps less 1% = 14.85
@@ -356,7 +360,7 @@ contract BatchNFTMinterNudgeDiscountLockableGateTest is NudgeDiscountLockableFix
     }
 
     function test_PotSteps_zeroWhenUnconfigured() public {
-        _fundPot(15 * P0_USDC);
+        _streamPot(15 * P0_USDC);
         assertEq(batch.potSteps(), 15);
 
         // p0 == 0
@@ -544,10 +548,221 @@ contract BatchNFTMinterNudgeDiscountLockableGateTest is NudgeDiscountLockableFix
         assertEq(batch.pendingBuyUSDC(), 0);
     }
 
+    /// @dev Story 038 regression: a DIRECT transfer is pot (it funds batches and shows in
+    ///      `availablePotUSDC`/`previewBatch`) but never counts toward `potSteps` or the figure
+    ///      handed to `authorize`.
+    function test_PotSteps_directFundingNotMetered_butFundsBatch() public {
+        _fundPot(15 * P0_USDC);
+        assertEq(batch.availablePotUSDC(), 15 * P0_USDC, "raw pot");
+        assertEq(batch.potSteps(), 0, "direct mint is not metered");
+        (uint256 f,,,,,,) = batch.previewBatch();
+        assertEq(f, 15, "but it still sets the batch");
+
+        _setGate();
+        (, uint256 free,) = _batchAs(caller, 0);
+        assertEq(free, 15, "direct funding pays out");
+        assertEq(gate.lastPotSteps(), 0, "the gate saw the metered figure");
+
+        // Metered + direct: the gate sees only the metered part.
+        _streamPot(3 * P0_USDC + P0_USDC / 2); // P0 grew 1 bp per paid mint: 3.5 steps' USDC for 3
+        assertEq(batch.potSteps(), 3);
+        _batchAs(caller, 0);
+        assertEq(gate.lastPotSteps(), 3);
+    }
+
+    // =====================================================================
+    // 8. Story 038: metered-pot accounting (`streamedPotUSDC`)
+    // =====================================================================
+
+    function _thirdPartySettle() internal {
+        address third = makeAddr("thirdParty");
+        usdc.mint(third, 1);
+        vm.startPrank(third);
+        usdc.approve(address(_potStreamer), 1);
+        _potStreamer.collectNudge(address(batch), address(usdc), 1);
+        vm.stopPrank();
+    }
+
+    function _assertMeteredWithinPot() internal view {
+        assertLe(batch.streamedPotUSDC(), batch.availablePotUSDC(), "streamedPotUSDC <= availablePotUSDC");
+    }
+
+    function test_Metered_creditedOnBatch_fromFlushAndThirdPartySettle() public {
+        _streamPot(5 * P0_USDC);
+        _thirdPartySettle(); // 5 steps land outside any batch, uncredited until the next batch
+        assertEq(batch.streamedPotUSDC(), 0, "credited lazily");
+        assertEq(batch.potSteps(), 5, "but the view already counts it");
+        _cfg(2, 3, 0);
+        _batchAs(caller, 0); // credits 5 steps, reserves 2
+        assertEq(batch.streamedPotUSDC(), 3 * P0_USDC, "5 credited, 2 debited");
+        _assertMeteredWithinPot();
+    }
+
+    function test_Metered_batchDebit_saturating_spendsMeteredFirst() public {
+        _streamPot(5 * P0_USDC);
+        _fundPot(5 * P0_USDC);
+        _cfg(7, 3, 0);
+        _batchAs(caller, 0); // reserves 7 steps: 5 metered + 2 direct
+        assertEq(batch.streamedPotUSDC(), 0, "saturates at zero, metered spent first");
+        assertEq(batch.availablePotUSDC(), 3 * P0_USDC, "3 direct steps left");
+        assertEq(batch.potSteps(), 0);
+        _assertMeteredWithinPot();
+    }
+
+    function test_Metered_rescueDebit_saturating() public {
+        _streamPot(5 * P0_USDC);
+        _thirdPartySettle(); // land the streamed USDC on the minter (un-flushed USDC is not pot yet)
+        _fundPot(5 * P0_USDC);
+        vm.startPrank(owner);
+        batch.rescueERC20(IERC20(address(usdc)), owner, 2 * P0_USDC);
+        assertEq(batch.streamedPotUSDC(), 3 * P0_USDC, "rescue credits, then debits metered first");
+        batch.rescueERC20(IERC20(address(usdc)), owner, 6 * P0_USDC);
+        vm.stopPrank();
+        assertEq(batch.streamedPotUSDC(), 0, "saturates");
+        assertEq(batch.availablePotUSDC(), 2 * P0_USDC);
+        _assertMeteredWithinPot();
+    }
+
+    /// @dev An uncredited third-party settle followed by a rescue of the whole pot must not leave a
+    ///      metered figure larger than the pot (rescue credits before it debits).
+    function test_Metered_rescueAfterUncreditedSettle_keepsInvariant() public {
+        _streamPot(5 * P0_USDC);
+        _thirdPartySettle();
+        vm.prank(owner);
+        batch.rescueERC20(IERC20(address(usdc)), owner, 5 * P0_USDC);
+        assertEq(batch.streamedPotUSDC(), 0);
+        _fundPot(P0_USDC);
+        _batchAs(caller, 0);
+        _assertMeteredWithinPot();
+    }
+
+    /// @dev Rescuing a non-discount token never touches the metered pot.
+    function test_Metered_rescueOtherToken_noDebit() public {
+        _streamPot(5 * P0_USDC);
+        _batchAs(caller, 0); // credit (5) and debit (5) -> 0; stream another 3
+        _streamPot(3 * P0_USDC + P0_USDC / 2);
+        _cfg(1, 3, 0);
+        _batchAs(caller, 0);
+        uint256 m = batch.streamedPotUSDC();
+        assertGt(m, 0);
+        phUSD.mint(address(batch), 1e18);
+        vm.prank(owner);
+        batch.rescueERC20(IERC20(address(phUSD)), owner, 1e18);
+        assertEq(batch.streamedPotUSDC(), m);
+    }
+
+    function test_Metered_buyAndBurn_leavesStreamedPotUnchanged() public {
+        _streamPot(10 * P0_USDC);
+        _cfg(4, 3, 0);
+        _batchAs(caller, 0); // reserves 4 steps; metered 6 left
+        uint256 m = batch.streamedPotUSDC();
+        assertEq(m, 6 * P0_USDC);
+        uint256 reserve = batch.pendingBuyUSDC();
+        vm.prank(buyer);
+        batch.buyAndBurn(reserve, 1, block.timestamp);
+        assertEq(batch.pendingBuyUSDC(), 0);
+        assertEq(batch.streamedPotUSDC(), m, "buyAndBurn moves the reserve only");
+        _assertMeteredWithinPot();
+    }
+
+    function test_Metered_setDiscountToken_resets() public {
+        _streamPot(5 * P0_USDC);
+        _cfg(2, 3, 0);
+        _batchAs(caller, 0);
+        assertGt(batch.streamedPotUSDC(), 0);
+        // The reserve must be empty to change the token.
+        uint256 reserve = batch.pendingBuyUSDC();
+        vm.prank(buyer);
+        batch.buyAndBurn(reserve, 1, block.timestamp);
+
+        vm.startPrank(owner);
+        batch.setDiscountToken(address(0));
+        assertEq(batch.streamedPotUSDC(), 0, "reset on token change");
+        batch.setDiscountToken(address(usdc));
+        vm.stopPrank();
+        assertEq(batch.streamedPotUSDC(), 0, "re-checkpointed: old settles not re-credited");
+        assertEq(batch.potSteps(), 0, "metered pot restarts from zero");
+        _streamPot(2 * P0_USDC + P0_USDC / 2); // P0 grew 1 bp per paid mint
+        assertEq(batch.potSteps(), 2, "new streamed inflow counts");
+    }
+
+    function test_Metered_setNudgeStreamer_rejectsV1() public {
+        NudgeStreamer v1 = new NudgeStreamer(owner);
+        vm.prank(owner);
+        vm.expectRevert();
+        batch.setNudgeStreamer(address(v1));
+        assertEq(batch.nudgeStreamer(), address(0));
+    }
+
+    function test_Metered_setNudgeStreamer_reCheckpointsWithoutCrediting() public {
+        _streamPot(5 * P0_USDC);
+        _thirdPartySettle(); // 5 steps settled by the CURRENT streamer, not yet credited
+
+        // A second V2 streamer that has already delivered 4 steps to this minter while inactive.
+        NudgeStreamerV2 b = new NudgeStreamerV2(owner);
+        vm.prank(owner);
+        b.registerStream(address(batch), address(usdc), 1 days);
+        address d = makeAddr("bDonor");
+        usdc.mint(d, 4 * P0_USDC + 1);
+        vm.startPrank(d);
+        usdc.approve(address(b), type(uint256).max);
+        b.collectNudge(address(batch), address(usdc), 4 * P0_USDC);
+        vm.warp(block.timestamp + 2 days);
+        b.collectNudge(address(batch), address(usdc), 1); // settles 4 steps to the minter
+        vm.stopPrank();
+        assertEq(b.totalStreamed(address(batch), address(usdc)), 4 * P0_USDC);
+
+        vm.prank(owner);
+        batch.setNudgeStreamer(address(b));
+        assertEq(batch.streamedPotUSDC(), 5 * P0_USDC, "old streamer's settles credited, new jump not");
+        assertEq(batch.potSteps(), 5);
+        assertEq(batch.availablePotUSDC(), 9 * P0_USDC, "the 4 steps are pot, just unmetered");
+        _assertMeteredWithinPot();
+    }
+
+    function test_Metered_streamerUnset_nonIncreasing() public {
+        _streamPot(5 * P0_USDC);
+        _thirdPartySettle(); // settled but not yet credited
+        vm.prank(owner);
+        batch.setNudgeStreamer(address(0));
+        uint256 m = batch.streamedPotUSDC();
+        assertEq(m, 5 * P0_USDC, "credited on the way out");
+        _fundPot(10 * P0_USDC);
+        assertEq(batch.potSteps(), 5, "direct funding does not raise it");
+        _cfg(2, 3, 0);
+        _batchAs(caller, 0);
+        assertLe(batch.streamedPotUSDC(), m, "only shrinks");
+        _fundPot(P0_USDC);
+        _batchAs(caller, 0);
+        assertLe(batch.streamedPotUSDC(), m);
+        _assertMeteredWithinPot();
+    }
+
     // ---- stream helper ----
 
-    function _streamSetup(uint256 amount) internal returns (NudgeStreamer streamer) {
-        streamer = new NudgeStreamer(owner);
+    NudgeStreamerV2 internal _potStreamer;
+
+    /// @dev Story 038: stream `amount` USDC into the pot through a `NudgeStreamerV2` (set up on
+    ///      first use) and warp two windows so it is fully released, un-flushed.
+    function _streamPot(uint256 amount) internal {
+        if (address(_potStreamer) == address(0)) {
+            _potStreamer = new NudgeStreamerV2(owner);
+            vm.startPrank(owner);
+            batch.setNudgeStreamer(address(_potStreamer));
+            _potStreamer.registerStream(address(batch), address(usdc), 10 days);
+            vm.stopPrank();
+        }
+        address donor = makeAddr("potDonor");
+        usdc.mint(donor, amount);
+        vm.startPrank(donor);
+        usdc.approve(address(_potStreamer), amount);
+        _potStreamer.collectNudge(address(batch), address(usdc), amount);
+        vm.stopPrank();
+        vm.warp(block.timestamp + 20 days);
+    }
+
+    function _streamSetup(uint256 amount) internal returns (NudgeStreamerV2 streamer) {
+        streamer = new NudgeStreamerV2(owner);
         vm.startPrank(owner);
         batch.setNudgeStreamer(address(streamer));
         streamer.registerStream(address(batch), address(usdc), 10 days);

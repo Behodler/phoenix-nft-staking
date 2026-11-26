@@ -21,6 +21,11 @@ import {IStepLockMinter} from "./interfaces/IStepLockMinter.sol";
 ///         included) may mint the whole pot. Lapse is computed from the pot, never stored: no
 ///         timestamp, keeper or poke.
 ///
+///         `potSteps` is the minter's METERED figure (story 038, audit run 29 H-01 `pns29h1`):
+///         `min(streamedPotUSDC, pot)`, counting only USDC delivered by `NudgeStreamerV2`'s linear
+///         release. A direct transfer to the minter funds batches but never advances a lapse, so
+///         a lock can be live while the raw pot holds many more steps than `reserved`.
+///
 ///         The gate holds nothing: burning happens at deposit, with no escrow and no refund. A
 ///         holder who never claims loses the burned NFTs; their steps go to the public at lapse.
 ///
