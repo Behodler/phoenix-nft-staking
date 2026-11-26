@@ -1187,7 +1187,9 @@ transaction, lapse a live lock and mint every step the holder had reserved. Now:
   donation). The public waits for the metered lapse; the owner can `clearLock()` or rescue the
   unreserved pot. Accepted.
 - With the minter's `nudgeStreamer` unset the metered pot only shrinks, so a live lock cannot
-  lapse naturally; `clearLock()` is the exit. `lock()` reads the minter's
+  lapse naturally; `clearLock()` is the exit.
+
+`lock()` reads the minter's
 `potSteps()` view (which includes the un-flushed stream); `authorize` uses the post-flush figure the
 minter passes. §10 pins the two equal.
 
