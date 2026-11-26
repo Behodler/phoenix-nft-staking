@@ -6,7 +6,7 @@ pragma solidity ^0.8.20;
 // predecessor. Keep it in substance identical to the original; gate behaviour lives in
 // `BatchNFTMinterNudgeDiscountLockableGate.t.sol`.
 
-import {NudgeStreamer} from "../src/NudgeStreamer.sol";
+import {NudgeStreamerV2} from "../src/NudgeStreamerV2.sol";
 import {NudgeDiscountLockableFixture} from "./BatchNFTMinterNudgeDiscountLockable.t.sol";
 import {MockERC20} from "./mocks/MockERC20.sol";
 
@@ -17,7 +17,7 @@ import {MockERC20} from "./mocks/MockERC20.sol";
 /// reflects the settled amount; and anything streamed after a batch lands in the LIVE pot, never
 /// in the reserve.
 contract BatchNFTMinterNudgeDiscountLockableStreamTest is NudgeDiscountLockableFixture {
-    NudgeStreamer internal streamer;
+    NudgeStreamerV2 internal streamer;
     address internal donor = makeAddr("donor");
 
     uint256 internal constant USDC_DURATION = 10 days;
@@ -25,7 +25,7 @@ contract BatchNFTMinterNudgeDiscountLockableStreamTest is NudgeDiscountLockableF
 
     function setUp() public override {
         super.setUp();
-        streamer = new NudgeStreamer(owner);
+        streamer = new NudgeStreamerV2(owner);
         vm.startPrank(owner);
         batch.setNudgeStreamer(address(streamer));
         streamer.registerStream(address(batch), address(usdc), USDC_DURATION);
@@ -52,7 +52,7 @@ contract BatchNFTMinterNudgeDiscountLockableStreamTest is NudgeDiscountLockableF
         MockERC20 stray = new MockERC20("S", "S");
         vm.prank(owner);
         vm.expectRevert(
-            abi.encodeWithSelector(NudgeStreamer.NudgeStreamer__NotWhitelisted.selector, address(batch), address(stray))
+            abi.encodeWithSelector(NudgeStreamerV2.NudgeStreamer__NotWhitelisted.selector, address(batch), address(stray))
         );
         streamer.registerStream(address(batch), address(stray), USDC_DURATION);
         // USDC was registered in setUp (it is whitelisted while being the discount token).

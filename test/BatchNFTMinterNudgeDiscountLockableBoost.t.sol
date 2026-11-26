@@ -12,7 +12,7 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 
 import {BatchNFTMinterNudgeDiscountLockable} from "../src/BatchNFTMinterNudgeDiscountLockable.sol";
-import {NudgeStreamer} from "../src/NudgeStreamer.sol";
+import {NudgeStreamerV2} from "../src/NudgeStreamerV2.sol";
 import {IMintDebtRatio} from "../src/interfaces/IMintDebtRatio.sol";
 import {NudgeDiscountLockableFixture} from "./BatchNFTMinterNudgeDiscountLockable.t.sol";
 import {MockITokenMinterV2} from "./mocks/MockITokenMinterV2.sol";
@@ -335,8 +335,8 @@ contract BatchNFTMinterNudgeDiscountLockableBoostTest is NudgeDiscountLockableFi
     // 5. View == tx, including a pending stream
     // =====================================================================
 
-    function _streamSetup() internal returns (NudgeStreamer streamer) {
-        streamer = new NudgeStreamer(owner);
+    function _streamSetup() internal returns (NudgeStreamerV2 streamer) {
+        streamer = new NudgeStreamerV2(owner);
         vm.startPrank(owner);
         batch.setNudgeStreamer(address(streamer));
         streamer.registerStream(address(batch), address(usdc), 10 days);
@@ -350,7 +350,7 @@ contract BatchNFTMinterNudgeDiscountLockableBoostTest is NudgeDiscountLockableFi
     }
 
     function test_ViewEqualsTx_withPendingStream() public {
-        NudgeStreamer streamer = _streamSetup();
+        NudgeStreamerV2 streamer = _streamSetup();
         _cfg(50, 3, 20);
         vm.warp(block.timestamp + 5 days);
         assertGt(streamer.pendingStream(address(batch), address(usdc)), 0, "the stream is pending");
@@ -393,7 +393,7 @@ contract BatchNFTMinterNudgeDiscountLockableBoostTest is NudgeDiscountLockableFi
     }
 
     function test_Quoted_streamInflowAfterPreview_stillSucceedsAtQuote() public {
-        NudgeStreamer streamer = _streamSetup();
+        NudgeStreamerV2 streamer = _streamSetup();
         (uint256 total, uint256 paidCost, uint8 boost) = _quotedSetup();
         vm.warp(block.timestamp + 5 days); // ~1,000 USDC more streams in: the live boost rises
         assertGt(streamer.pendingStream(address(batch), address(usdc)), 0);

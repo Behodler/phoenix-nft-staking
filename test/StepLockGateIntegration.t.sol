@@ -7,7 +7,7 @@ import {INFTMinterV2} from "yield-claim-nft/interfaces/INFTMinterV2.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 import {BatchNFTMinterNudgeDiscountLockable} from "../src/BatchNFTMinterNudgeDiscountLockable.sol";
-import {NudgeStreamer} from "../src/NudgeStreamer.sol";
+import {NudgeStreamerV2} from "../src/NudgeStreamerV2.sol";
 import {StepLockGate} from "../src/StepLockGate.sol";
 import {IStepLockMinter} from "../src/interfaces/IStepLockMinter.sol";
 import {NudgeDiscountLockableFixture} from "./BatchNFTMinterNudgeDiscountLockable.t.sol";
@@ -17,11 +17,12 @@ import {MockNFTMinterV2Burnable} from "./mocks/MockNFTMinterV2Burnable.sol";
 ///
 /// Wires the real gate to the real lockable minter (nft-staking:036) through
 /// `NudgeDiscountLockableFixture`, a burnable NFTMinterV2 mock (the gate is an authorised burner) and
-/// the real `NudgeStreamer` (the pot streams in with `vm.warp`). Covers the plan §3.3 bullets that
+/// the real `NudgeStreamerV2` (the pot streams in with `vm.warp`; story 038: only streamed inflow
+/// advances a lapse, so every lapse-dependent pot is funded through the streamer). Covers the plan §3.3 bullets that
 /// involve a batch: lock-out and lapse, the holder's cap (never boost overflow), early mint,
 /// reverting holder batches, re-lock after lapse, view/in-batch `potSteps` agreement, bonus streams
 /// and `previewBatchFor`.
-contract StepLockGateIntegrationTest is NudgeDiscountLockableFixture {
+abstract contract StepLockGateIntegrationFixture is NudgeDiscountLockableFixture {
     event LockClaimed(address indexed holder, uint256 reserved, uint256 potSteps);
     event LockLapsed(address indexed holder, uint256 reserved, uint256 potSteps);
     event TempDiscountApplied(uint256 overflowFree, uint8 boost, uint8 effectivePercent);
@@ -33,13 +34,13 @@ contract StepLockGateIntegrationTest is NudgeDiscountLockableFixture {
 
     StepLockGate internal gate;
     MockNFTMinterV2Burnable internal burnable;
-    NudgeStreamer internal streamer;
+    NudgeStreamerV2 internal streamer;
 
     address internal holder = makeAddr("holder");
     address internal other = makeAddr("other");
     address internal donor = makeAddr("donor");
 
-    function setUp() public override {
+    function setUp() public virtual override {
         super.setUp();
 
         // Swap the fixture's NFTMinterV2 mock for the burnable one, configured identically.
@@ -54,7 +55,7 @@ contract StepLockGateIntegrationTest is NudgeDiscountLockableFixture {
         }
         minter = burnable;
 
-        streamer = new NudgeStreamer(owner);
+        streamer = new NudgeStreamerV2(owner);
 
         uint256[] memory accepted = new uint256[](3);
         accepted[0] = 1;
@@ -125,6 +126,17 @@ contract StepLockGateIntegrationTest is NudgeDiscountLockableFixture {
         streamer.collectNudge(address(batch), token, amount);
     }
 
+    /// @dev Story 038: fund the pot through the streamer and let it stream out COMPLETELY (two
+    ///      windows, so the per-second floor leaves no dust in the buffer). This is METERED
+    ///      inflow, the only kind that advances a lapse. Un-flushed until the next batch, which
+    ///      `potSteps()` / `previewBatchFor` count exactly as the in-batch credit does.
+    ///      Replaces `_fundPot` (a direct mint, which no longer advances a lapse) at every
+    ///      lapse-dependent call site in this file.
+    function _streamPot(uint256 usdcAmount) internal {
+        _donate(address(usdc), usdcAmount);
+        vm.warp(block.timestamp + 2 * USDC_DURATION);
+    }
+
     function _lock(address who, uint256 index, uint256 steps) internal {
         vm.prank(who);
         gate.lock(index, steps);
@@ -141,12 +153,17 @@ contract StepLockGateIntegrationTest is NudgeDiscountLockableFixture {
         }
     }
 
+}
+
+/// @dev Story 038: the shared setup and helpers above are an abstract fixture so that
+///      `StepLockGateH01Regression.t.sol` can extend them without re-running these tests.
+contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
     // =====================================================================
     // 1. Lock-out, then lapse: the public mints the whole pot
     // =====================================================================
 
     function test_NonHolderLockedOut_untilLapse_thenMintsWholePot() public {
-        _fundPot(2 * P0_USDC);
+        _streamPot(2 * P0_USDC);
         _lock(holder, 1, 3);
         assertEq(nft.balanceOf(holder, 1), 7, "3 steps burn 3 of index 1 from the holder");
         assertEq(nft.balanceOf(other, 1), 10, "third party untouched");
@@ -159,14 +176,14 @@ contract StepLockGateIntegrationTest is NudgeDiscountLockableFixture {
         batch.batchMint(total, 0, recipient, paidCost, _bonusTokens(), _zeros());
 
         // Pot reaches reserved (3): still locked.
-        _fundPot(P0_USDC);
+        _streamPot(P0_USDC);
         assertEq(batch.potSteps(), 3);
         vm.prank(other);
         vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__Locked.selector, holder, 3));
         batch.batchMint(total, 0, recipient, paidCost, _bonusTokens(), _zeros());
 
         // Pot reaches reserved + 1 (4): lapsed. The public mints the WHOLE pot.
-        _fundPot(P0_USDC);
+        _streamPot(P0_USDC);
         assertEq(batch.potSteps(), 4);
         Preview memory p = _previewFor(other);
         assertFalse(p.lockedOut);
@@ -199,7 +216,7 @@ contract StepLockGateIntegrationTest is NudgeDiscountLockableFixture {
 
         _lock(holder, 2, 4);
         // 3.5 steps: live (3 <= 4); the holder takes 3, half a step stays.
-        _fundPot(3 * P0_USDC + P0_USDC / 2);
+        _streamPot(3 * P0_USDC + P0_USDC / 2);
         Preview memory p = _previewFor(holder);
         assertEq(p.free, 3);
         (uint256 overflowFree, uint8 boost,,) = batch.previewBoost();
@@ -220,7 +237,7 @@ contract StepLockGateIntegrationTest is NudgeDiscountLockableFixture {
 
     function test_HolderCapBindsAtReserved_potEqualsReserved() public {
         _lock(holder, 1, 3);
-        _fundPot(3 * P0_USDC);
+        _streamPot(3 * P0_USDC);
         (, uint256 free,) = _batchAs(holder);
         assertEq(free, 3, "never more than reserved");
         assertEq(batch.availablePotUSDC(), 0);
@@ -232,7 +249,7 @@ contract StepLockGateIntegrationTest is NudgeDiscountLockableFixture {
 
     function test_HolderMintsEarly_smallerBatch_lockEnds() public {
         _lock(holder, 1, 5);
-        _fundPot(2 * P0_USDC);
+        _streamPot(2 * P0_USDC);
         vm.expectEmit(address(gate));
         emit LockClaimed(holder, 5, 2);
         (, uint256 free,) = _batchAs(holder);
@@ -242,7 +259,7 @@ contract StepLockGateIntegrationTest is NudgeDiscountLockableFixture {
 
         // The undelivered steps are forfeit: the next pot is public (after the gap rule clears).
         // The paid mints raised P0 by 1 bp each, so fund 3.5 steps' USDC for 3 whole steps.
-        _fundPot(3 * P0_USDC + P0_USDC / 2);
+        _streamPot(3 * P0_USDC + P0_USDC / 2);
         assertFalse(_previewFor(other).lockedOut);
         (, free,) = _batchAs(other);
         assertEq(free, 3);
@@ -254,7 +271,7 @@ contract StepLockGateIntegrationTest is NudgeDiscountLockableFixture {
 
     function test_HolderBatch_potBelowOneStep_revertsNoDiscount_lockSurvives() public {
         _lock(holder, 1, 3);
-        _fundPot(P0_USDC / 2);
+        _streamPot(P0_USDC / 2);
         assertEq(batch.potSteps(), 0);
         vm.prank(holder);
         vm.expectRevert(BatchNFTMinterNudgeDiscountLockable.BatchMint__NoDiscountAvailable.selector);
@@ -268,7 +285,7 @@ contract StepLockGateIntegrationTest is NudgeDiscountLockableFixture {
 
     function test_HolderBatch_totalMismatch_lockSurvives() public {
         _lock(holder, 1, 3);
-        _fundPot(2 * P0_USDC);
+        _streamPot(2 * P0_USDC);
         Preview memory p = _previewFor(holder);
         vm.prank(holder);
         vm.expectRevert(
@@ -293,7 +310,7 @@ contract StepLockGateIntegrationTest is NudgeDiscountLockableFixture {
 
     function test_LockOnLapsedLock_blockedUntilPublicBatch_thenNewHolder() public {
         _lock(holder, 1, 2);
-        _fundPot(3 * P0_USDC); // lapsed (3 > 2), still recorded
+        _streamPot(3 * P0_USDC); // lapsed (3 > 2), still recorded
         vm.prank(other);
         vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__LockRecorded.selector, holder));
         gate.lock(1, 5);
@@ -317,13 +334,13 @@ contract StepLockGateIntegrationTest is NudgeDiscountLockableFixture {
 
     function test_GapRule_afterClaim_newLockNeedsPublicBatch() public {
         _lock(holder, 1, 2);
-        _fundPot(2 * P0_USDC);
+        _streamPot(2 * P0_USDC);
         _batchAs(holder);
         vm.prank(other);
         vm.expectRevert(StepLockGate.StepLock__PublicBatchRequired.selector);
         gate.lock(1, 1);
 
-        _fundPot(P0_USDC + P0_USDC / 2); // P0 grew 1 bp per paid mint: 1.5 steps' USDC for 1 step
+        _streamPot(P0_USDC + P0_USDC / 2); // P0 grew 1 bp per paid mint: 1.5 steps' USDC for 1 step
         _batchAs(other); // public batch
         assertFalse(gate.publicBatchRequired());
         _lock(other, 1, 1);
@@ -403,7 +420,7 @@ contract StepLockGateIntegrationTest is NudgeDiscountLockableFixture {
 
     function test_PreviewBatchFor_matchesOutcomes() public {
         _lock(holder, 1, 4);
-        _fundPot(2 * P0_USDC + P0_USDC / 2);
+        _streamPot(2 * P0_USDC + P0_USDC / 2);
 
         Preview memory po = _previewFor(other);
         assertTrue(po.lockedOut, "other locked out");
@@ -424,7 +441,7 @@ contract StepLockGateIntegrationTest is NudgeDiscountLockableFixture {
         assertEq(before - usds.balanceOf(holder), ph.paidCost);
 
         // After the claim there is no live lock: nobody is locked out.
-        _fundPot(P0_USDC);
+        _streamPot(P0_USDC);
         po = _previewFor(other);
         assertFalse(po.lockedOut);
         (, free,) = _batchAs(other);
@@ -437,7 +454,7 @@ contract StepLockGateIntegrationTest is NudgeDiscountLockableFixture {
 
     function test_GatePausedOrDisabled_minterStillBatches_holderStillClaims() public {
         _lock(holder, 1, 3);
-        _fundPot(2 * P0_USDC);
+        _streamPot(2 * P0_USDC);
         vm.prank(pauser);
         gate.pause();
         vm.prank(owner);
@@ -449,10 +466,146 @@ contract StepLockGateIntegrationTest is NudgeDiscountLockableFixture {
 
     function test_ClearLock_unblocksPublic() public {
         _lock(holder, 1, 3);
-        _fundPot(2 * P0_USDC);
+        _streamPot(2 * P0_USDC);
         vm.prank(owner);
         gate.clearLock();
         (, uint256 free,) = _batchAs(other);
         assertEq(free, 2);
+    }
+
+    // =====================================================================
+    // 10. Story 038 (audit run 29 H-01): lapse is decided on the METERED pot
+    // =====================================================================
+
+    /// @dev Direct transfers fund batches but never advance a lapse: with a raw pot far past the
+    ///      reservation, the lock is still live and the public is still refused.
+    function test_DirectFunding_neverLapses_publicStillRefused() public {
+        _lock(holder, 1, 3);
+        _fundPot(20 * P0_USDC); // raw pot 20 steps, metered 0
+        assertEq(batch.potSteps(), 0, "direct mint is not metered");
+        (address h,, bool live) = _lockState();
+        assertEq(h, holder);
+        assertTrue(live, "raw pot >> reserved, lock still live");
+        assertTrue(_previewFor(other).lockedOut);
+        (, uint256 total,, uint256 paidCost,,,) = batch.previewBatch();
+        vm.prank(other);
+        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__Locked.selector, holder, 3));
+        batch.batchMint(total, 0, recipient, paidCost, _bonusTokens(), _zeros());
+    }
+
+    /// @dev A natural, streamer-only lapse behaves exactly as story 037 specifies.
+    function test_NaturalStreamedLapse_asStory037() public {
+        _lock(holder, 1, 3);
+        _donate(address(usdc), 100 * P0_USDC / 10); // 1 step per day over 10 days
+        vm.warp(block.timestamp + 3 days + 1 hours);
+        assertEq(batch.potSteps(), 3, "at reserved: live");
+        assertTrue(_previewFor(other).lockedOut);
+
+        vm.warp(block.timestamp + 1 days);
+        assertEq(batch.potSteps(), 4, "reserved + 1: lapsed");
+        (,, bool live) = _lockState();
+        assertFalse(live);
+        Preview memory p = _previewFor(other);
+        assertFalse(p.lockedOut);
+        vm.expectEmit(address(gate));
+        emit LockLapsed(holder, 3, 4);
+        (, uint256 free,) = _batchAs(other);
+        assertEq(free, 4, "public mints the whole pot");
+        assertEq(batch.availablePotUSDC(), 0);
+        (address h,,) = _lockState();
+        assertEq(h, address(0));
+        assertFalse(gate.publicBatchRequired(), "publicBatchRequired cleared");
+    }
+
+    /// @dev Griefing: repeated 1-wei `collectNudge`s by a third party settle the stream TO the
+    ///      minter outside any `batchMint`. Every such settle is metered, so metered `potSteps`
+    ///      tracks the whole streamed pot and still reaches `reserved + 1`; a public batch then
+    ///      lapses the lock. (Each deposit recomputes the streamer's rate over a fresh window, a
+    ///      pre-existing `NudgeStreamer` property that slows, but never stops, the release.)
+    function test_Griefing_oneWeiCollectNudge_cannotKeepLockAlive() public {
+        _lock(holder, 1, 3);
+        _donate(address(usdc), 100 * P0_USDC / 10);
+        address griefer = makeAddr("griefer");
+        usdc.mint(griefer, 1_000);
+        vm.prank(griefer);
+        usdc.approve(address(streamer), type(uint256).max);
+
+        uint256 i;
+        while (batch.potSteps() <= 3) {
+            vm.warp(block.timestamp + 6 hours);
+            vm.prank(griefer);
+            streamer.collectNudge(address(batch), address(usdc), 1);
+            // Metered == every USDC the streamer has delivered (minus nothing: no batch yet).
+            assertEq(
+                batch.potSteps(),
+                (usdc.balanceOf(address(batch)) + streamer.pendingStream(address(batch), address(usdc))) / P0_USDC,
+                "every settle is metered"
+            );
+            require(++i < 200, "lapse never reached");
+        }
+        assertGt(usdc.balanceOf(address(batch)), 0, "settled outside batchMint");
+        uint256 steps = batch.potSteps();
+        assertEq(steps, 4);
+        vm.expectEmit(address(gate));
+        emit LockLapsed(holder, 3, steps);
+        (, uint256 free,) = _batchAs(other);
+        assertEq(free, steps);
+    }
+
+    /// @dev `lock()` reads the METERED view: a raw pot past `reserved` does not make the new lock
+    ///      "born lapsed" when the metered pot is not.
+    function test_Lock_succeedsWhenRawPotExceedsReserved_butMeteredDoesNot() public {
+        _streamPot(2 * P0_USDC); // 2 metered steps
+        _fundPot(10 * P0_USDC); // + 10 unmetered steps
+        assertEq(batch.potSteps(), 2);
+
+        // Below the METERED figure a lock is still born lapsed...
+        vm.prank(holder);
+        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__WouldBeLapsed.selector, 2, 1));
+        gate.lock(1, 1);
+
+        // ...but the raw 12 steps do not make a 3-step lock born lapsed.
+        _lock(holder, 1, 3);
+        (address h, uint256 reserved, bool live) = _lockState();
+        assertEq(h, holder);
+        assertEq(reserved, 3);
+        assertTrue(live, "lockInfo agrees: live");
+    }
+
+    /// @dev View `potSteps()` (and so `lock()`/`lockInfo`) and `previewBatchFor` agree with the
+    ///      in-batch `authorize` argument (read off `LockClaimed`) after a third-party settle, an
+    ///      un-flushed stream AND a direct donation, all at once.
+    function test_PotStepsView_agreesWithInBatch_thirdPartySettle_unflushed_donation() public {
+        _lock(holder, 1, 8);
+        _donate(address(usdc), 100 * P0_USDC / 10); // 1 step/day
+        vm.warp(block.timestamp + 2 days + 1 hours);
+
+        // Third-party settle lands ~2 steps outside any batch.
+        address third = makeAddr("third");
+        usdc.mint(third, 1);
+        vm.startPrank(third);
+        usdc.approve(address(streamer), 1);
+        streamer.collectNudge(address(batch), address(usdc), 1);
+        vm.stopPrank();
+        assertGt(usdc.balanceOf(address(batch)), 0);
+
+        // More un-flushed accrual, plus a direct donation that must not count.
+        vm.warp(block.timestamp + 2 days);
+        _fundPot(5 * P0_USDC);
+        uint256 viewSteps = batch.potSteps();
+        assertGe(viewSteps, 3);
+        assertLe(viewSteps, 8, "still live");
+        uint256 rawSteps =
+            (usdc.balanceOf(address(batch)) + streamer.pendingStream(address(batch), address(usdc))) / P0_USDC;
+        assertEq(rawSteps, viewSteps + 5, "the donation is pot but not metered");
+        assertTrue(_previewFor(other).lockedOut, "previewBatchFor: other locked out");
+        Preview memory ph = _previewFor(holder);
+        assertFalse(ph.lockedOut);
+        assertEq(ph.free, 8, "holder's batch: raw pot capped at reserved");
+
+        vm.expectEmit(address(gate));
+        emit LockClaimed(holder, 8, viewSteps);
+        (, uint256 free,) = _batchAs(holder);
+        assertEq(free, ph.free, "preview == outcome");
     }
 }
