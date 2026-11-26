@@ -1071,9 +1071,12 @@ and frozen and is not modified. Everything in §9 applies unchanged except as li
    predecessor. The five predecessor suites are copied as
    `test/BatchNFTMinterNudgeDiscountLockable{,Boost,Buy,Stream,Invariant}.t.sol` and run with the
    gate unset to prove that.
-2. **`authorize` inside `batchMint`.** In §9.5 steps 5 + 6, after the flush (step 3) and the pot
-   read, the minter computes the uncapped `potSteps = floor(potUSD / P0)` with the same PSM maths
-   and calls `cap = lockGate.authorize(msg.sender, potSteps)`. This is load-bearing ordering
+2. **`authorize` inside `batchMint`.** In §9.5 steps 5 + 6, after the flush and the metered credit
+   (step 3) and the pot read, the minter computes the uncapped **metered**
+   `potSteps = floor(netUSD(min(streamedPotUSDC, potUSDC)) / P0)` with the same PSM maths and calls
+   `cap = lockGate.authorize(msg.sender, potSteps)` (story 038, §12; before it, `potSteps` was the
+   raw `floor(potUSD / P0)`, which audit run 29 H-01 showed a donation could inflate). The batch
+   maths below still use the **raw** pot, so payouts are unchanged. This is load-bearing ordering
    **(g)**: the call comes before `NoDiscountAvailable`, `BoostNotAvailable`, `TotalMismatch`,
    `MaxPaymentExceeded`, the step-7 reserve, the pull and every mint. A refusing gate (e.g.
    `Locked(holder, reserved)`) reverts the whole batch with nothing moved, and the revert
@@ -1092,16 +1095,20 @@ and frozen and is not modified. Everything in §9 applies unchanged except as li
 
    The boost derives from `overflow` only. With `lockCap == type(uint256).max` this is exactly
    §9's maths. A lock cap of 0 gives `free == 0`, i.e. `NoDiscountAvailable`.
-4. **`potSteps()`**, an external view: the uncapped whole steps the next batch would hand the
-   gate. Like `previewBatch` it adds the un-flushed discount-token stream
-   (`NudgeStreamer.pendingStream(this, discountToken)`) to `balance - pendingBuyUSDC`, so a read
-   before the transaction equals the in-batch figure after the flush (pinned by
-   `test_Authorize_receivesMsgSender_andPostFlushPotSteps`). It is **not** capped by
+4. **`potSteps()`**, an external view: the uncapped **metered** whole steps the next batch would
+   hand the gate (story 038). It computes `min(metered, pot)`, where `pot` is
+   `balance - pendingBuyUSDC` plus the un-flushed discount-token stream
+   (`pendingStream(this, discountToken)`) and `metered` is `streamedPotUSDC` plus the
+   not-yet-credited `totalStreamed` delta plus the same un-flushed stream. A read before the
+   transaction therefore equals the in-batch figure after the flush and credit (pinned by
+   `test_Authorize_receivesMsgSender_andPostFlushPotSteps` and
+   `test_PotStepsView_agreesWithInBatch_thirdPartySettle_unflushed_donation`). It is **not** capped by
    `maxFreePerBatch`, so a reservation larger than the cap can still lapse. It returns 0 when not
    computable (no discount token or PSM, no NFT minter, dispatcher index or dispatcher, or
    `P0 == 0`). The gate uses it to test for a lapse outside a batch.
 5. **`previewBatchFor(address caller)`** returns `previewBatch()`'s seven fields computed with
-   the caller's cap from `lockGate.previewCap(caller, potSteps)` (no cap when the gate is unset),
+   the caller's cap from `lockGate.previewCap(caller, potSteps)`, fed the same metered figure as
+   `potSteps()` (no cap when the gate is unset),
    plus a trailing `bool lockedOut`. When `lockedOut` is true the batch fields read zero; `potUSD`
    and `nextStepUSDC` are still returned. `previewBatch()` keeps its predecessor ABI and stays
    lock-unaware, so existing off-chain consumers are unaffected; a lock-aware UI uses
@@ -1110,8 +1117,12 @@ and frozen and is not modified. Everything in §9 applies unchanged except as li
 
 ### 10.2 Holder-batch reservation (decision D3)
 
-A lock is live only while `potSteps <= reserved`, so in a live-lock batch the cap almost never cuts
-whole steps; it matters for the fractional remainder. Any batch with a lock cap therefore reserves
+`authorize`, `potSteps()` and the previews all pass the **metered** figure (story 038); the batch
+itself (free count, reserve, payouts) is computed from the **raw** pot. A lock is live only while
+the metered `potSteps <= reserved`, so in a live-lock batch fed only by the streamer the cap almost
+never cuts whole steps; it matters for the fractional remainder. When direct transfers have pushed
+the raw pot past the reservation, the holder's batch takes `reserved` free NFTs out of it and the
+rest stays pot for the next public batch. Any batch with a lock cap therefore reserves
 only `free * P0`-worth of USDC, rounded up in the protocol's favour, never the whole pot. The
 fractional remainder (and anything above the cap) stays as ordinary, unreserved, rescuable pot for
 the next public batch, and is never counted as `overflowFree`. A public batch (cap
@@ -1142,8 +1153,9 @@ directly.
 ### 10.5 Size
 
 Runtime size under phStaging2's build profile (solc 0.8.20, optimizer on, 10,000 runs, via_ir):
-20,617 bytes, against the EIP-170 limit of 24,576 (the predecessor measures 19,258 with the same
-command). This repo's own `foundry.toml` stays on legacy codegen with the optimizer off.
+20,617 bytes at story 036, **21,743 bytes after story 038's metered pot**, against the EIP-170
+limit of 24,576 (the predecessor measures 19,258 with the same command). `NudgeStreamerV2`
+measures 3,291 bytes (V1: 3,211). This repo's own `foundry.toml` stays on legacy codegen with the optimizer off.
 
 ## 11. StepLockGate (story 037)
 
@@ -1155,7 +1167,27 @@ phase-2-staging `docs/NudgeLock/step-lock-plan.md` §3.1, §5, §6.
 
 A lock is `{holder, reserved}`. It is **live** while `potSteps <= reserved` and **lapsed** once the
 pot holds one whole step more (`potSteps >= reserved + 1`). Lapse is computed from the pot every
-time the gate is asked, never stored: no timestamp, keeper or poke. `lock()` reads the minter's
+time the gate is asked, never stored: no timestamp, keeper or poke.
+
+**Lapse is defined on the METERED pot** (story 038, audit run 29 H-01 `pns29h1` / F-01
+`pns29f1`): `potSteps` counts `min(streamedPotUSDC, pot)`, i.e. only USDC that reached the minter
+through `NudgeStreamerV2`'s linear release (§12), whoever triggered the settle. Before story 038 it
+counted the raw balance, so a contract could `transfer` USDC to the minter and `batchMint` in one
+transaction, lapse a live lock and mint every step the holder had reserved. Now:
+
+- Direct transfers **fund** batches (the holder's claim and later public batches pay from the raw
+  pot) but **never advance a lapse**. A non-holder's `transfer + batchMint` in one transaction
+  reverts `StepLock__Locked(holder, reserved)` (`0x6c799e2d`); pinned by
+  `test/StepLockGateH01Regression.t.sol`.
+- The only accepted sniping race is the **natural** one: once the streamed pot passes `reserved`
+  by one whole step (the grace step), the public, the former holder included, may mint the whole
+  pot. A large real `collectNudge` deposit raises the stream rate and so speeds the metered lapse;
+  that is metered, costly (the deposit funds the pot for others) and accepted.
+- A lock can be live while the **raw** pot holds many more steps than `reserved` (e.g. after a
+  donation). The public waits for the metered lapse; the owner can `clearLock()` or rescue the
+  unreserved pot. Accepted.
+- With the minter's `nudgeStreamer` unset the metered pot only shrinks, so a live lock cannot
+  lapse naturally; `clearLock()` is the exit. `lock()` reads the minter's
 `potSteps()` view (which includes the un-flushed stream); `authorize` uses the post-flush figure the
 minter passes. §10 pins the two equal.
 
@@ -1176,7 +1208,8 @@ minter passes. §10 pins the two equal.
   forfeits the burned NFTs (the steps go to the public at lapse). A holder batch that reverts
   (`NoDiscountAvailable` below one step, `TotalMismatch`, ...) rolls back the gate's claim, so the
   lock survives.
-- At lapse the public, the former holder included, may mint the whole pot (accepted sniping race).
+- At a (metered) lapse the public, the former holder included, may mint the whole pot (accepted
+  natural sniping race, see above).
 - `clearLock()` (owner) ends a recorded lock, live or lapsed, with no refund, and sets
   `publicBatchRequired`.
 
@@ -1184,8 +1217,14 @@ minter passes. §10 pins the two equal.
 
 Hardcoded on. After a claim or a `clearLock`, `lock` reverts `StepLock__PublicBatchRequired` until a
 public batch has run. A lapsed lock stays recorded, and `lock` reverts `StepLock__LockRecorded` until
-a public batch ends it. So at least one public batch separates any two locks, and a holder cannot
-claim and relock in one transaction. Once lapsed, the former holder's own batch counts as public.
+a public batch ends it. So at least one public batch separates any two locks. Once lapsed, the
+former holder's own batch counts as public.
+
+This does **not** stop a holder from claiming and relocking in one transaction: a contract can
+claim, top the raw pot up so its own next batch is public, run that "public" batch and then
+`lock()` again, all atomically. That is audit run 29 **L-01 (`pns29l1`), open and not fixed by
+story 038**; closing it needs caller/block separation in the gate. Earlier text here claimed the
+opposite, which was false.
 
 ### 11.3 `enable()` guard (§6, D8)
 
@@ -1216,3 +1255,49 @@ All owner parameters are constructor arguments (no silent defaults): accepted in
 reservation but blocks extension), `maxPriceSpreadBps`. The plan's D1 values are 1/2/3, 10 and 10;
 the phStaging2 deploy scripts pass them. Runtime size in this repo's build (optimizer off): 10,778
 bytes.
+
+## 12. NudgeStreamerV2 (story 038)
+
+`src/NudgeStreamerV2.sol` is a hand-maintained copy of `NudgeStreamer` (deployed
+on mainnet at `0xF7e26179D6971985107AF66b078932D6484eBEAA`, frozen: `src/NudgeStreamer.sol` and
+`src/INudgeStreamer.sol` are not modified) with one addition, exposed through
+`src/INudgeStreamerV2.sol`:
+
+```solidity
+mapping(address => mapping(address => uint256)) public totalStreamed; // batchMinter => token => cumulative
+```
+
+`_settle` increments `totalStreamed[recipient][token]` by the settled amount, before the transfer.
+`_settle` is the single choke point for every outbound stream transfer, reached from
+`pullPendingStream`, from a **permissionless** `collectNudge` (which settles to the minter before
+the deposit) and from the owner's `registerStream`. The counter never decreases.
+
+**Why it exists (audit run 29 H-01).** §11.1 defines lapse on metered inflow. Measuring the
+minter's balance around its own `pullPendingStream` would miss settles triggered by a donor's or a
+griefer's `collectNudge`, so lapse would run late, and a holder could keep a lock alive indefinitely
+with repeated `collectNudge(minter, usdc, 1 wei)` calls. Checkpointing the counter meters exactly,
+whoever triggers the settle.
+
+**How the lockable minter uses it.**
+
+- `streamedPotUSDC` is the metered pot. `_creditStreamed()` runs in `batchMint` right after the
+  flush: `streamedPotUSDC += totalStreamed(this, discountToken) - checkpoint`, then re-checkpoints.
+  `rescueERC20` on the discount token credits too, before its debit.
+- Debits saturate and spend the metered pot first: after a batch by `reservedUSDC`, on a
+  discount-token rescue by `amount`. `buyAndBurn` moves only the reserve and leaves it unchanged.
+  `streamedPotUSDC <= availablePotUSDC()` always holds
+  (`invariant_StreamedPotNeverExceedsPot`), and the lapse read takes `min()` with the pot anyway.
+- `setDiscountToken` resets `streamedPotUSDC` to 0 and re-checkpoints to the new token.
+- `setNudgeStreamer` credits whatever the old streamer settled, then checkpoints the new
+  streamer's current `totalStreamed` **without crediting that jump**. It probes the new streamer for
+  `totalStreamed`, so a V1 `NudgeStreamer` reverts at configuration time rather than inside every
+  `batchMint`. `address(0)` stays allowed (streams off).
+
+**The lockable minter requires V2.** V1 stays live for the other minters that use it; nothing about
+V1 changes. Deploying V2, registering streams, repointing donors and migrating the buffer still held
+by V1 for the old minter (routed through V2's `collectNudge` so it counts as metered as it streams
+out) are phase-2-staging's job (phStaging2:141/142), not this repo's.
+
+The ported suite `test/NudgeStreamerV2.t.sol` reruns every V1 behaviour test against V2 and adds
+the counter tests. V2 keeps the `NudgeStreamer__` error names and the event set unchanged, so donors
+decode reverts and indexers read events identically against either version.
