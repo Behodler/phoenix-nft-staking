@@ -95,7 +95,11 @@ contract NudgeStreamerV2Test is Test {
     );
     event Streamed(address indexed batchMinter, address indexed token, uint256 amount);
     event NudgeCollected(
-        address indexed batchMinter, address indexed token, address indexed donor, uint256 amount, uint256 rewardPerSecond
+        address indexed batchMinter,
+        address indexed token,
+        address indexed donor,
+        uint256 amount,
+        uint256 rewardPerSecond
     );
 
     function setUp() public {
@@ -207,7 +211,9 @@ contract NudgeStreamerV2Test is Test {
         token.mint(address(donor), amount);
 
         vm.expectEmit(true, true, true, true, address(streamer));
-        emit NudgeCollected(address(batchMinter), address(token), address(donor), amount, (amount * PRECISION) / DURATION);
+        emit NudgeCollected(
+            address(batchMinter), address(token), address(donor), amount, (amount * PRECISION) / DURATION
+        );
 
         donor.donate(address(streamer), address(batchMinter), address(token), amount);
 
@@ -303,7 +309,9 @@ contract NudgeStreamerV2Test is Test {
 
         vm.warp(block.timestamp + DURATION * 10); // far past the window
 
-        assertEq(streamer.pendingStream(address(batchMinter), address(token)), 1000, "capped at buffer, no over-accrual");
+        assertEq(
+            streamer.pendingStream(address(batchMinter), address(token)), 1000, "capped at buffer, no over-accrual"
+        );
 
         uint256 bmBefore = token.balanceOf(address(batchMinter));
         vm.prank(address(batchMinter));
@@ -393,7 +401,9 @@ contract NudgeStreamerV2Test is Test {
         // Because the window was not reset, the remaining 500 drains over the
         // remaining 500 seconds — i.e. depletion completes at the original t0+DURATION.
         vm.warp(block.timestamp + 500);
-        assertEq(streamer.pendingStream(address(batchMinter), address(token)), 500, "remainder drains on original schedule");
+        assertEq(
+            streamer.pendingStream(address(batchMinter), address(token)), 500, "remainder drains on original schedule"
+        );
     }
 
     // =====================================================================
@@ -855,9 +865,7 @@ contract NudgeStreamerV2Test is Test {
         assertEq(_rate(), rateBefore, "sub-minimum deposit does not restart the window");
         assertEq(_buffer(), 10e6 - 1e6 + (MIN_RESTART - 1), "sub-minimum deposit credited in full");
         assertEq(token.balanceOf(address(batchMinter)), 1e6, "accrued still settled at the old rate");
-        assertEq(
-            token.balanceOf(address(streamer)), heldBefore - 1e6 + (MIN_RESTART - 1), "deposit pulled in full"
-        );
+        assertEq(token.balanceOf(address(streamer)), heldBefore - 1e6 + (MIN_RESTART - 1), "deposit pulled in full");
     }
 
     function test_collectNudge_atMinimumDepositRestarts() public {
