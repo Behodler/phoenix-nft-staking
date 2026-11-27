@@ -1068,7 +1068,10 @@ and frozen and is not modified. Everything in §9 applies unchanged except as li
 1. **`lockGate`** (`IStepLockGate`), set by `setLockGate(address)` (`onlyOwner`, emits
    `LockGateSet(previous, current)`, callable while paused). `address(0)` means no lock: the gate
    is not called, the lock cap is `type(uint256).max`, and the contract behaves exactly like its
-   predecessor. The five predecessor suites are copied as
+   predecessor. The gate reads this getter back through `IStepLockMinter.lockGate()` and refuses
+   `lock()` / `enable()` unless it names that gate (story 039, audit run 29 M-01 `pns29m1`; see
+   §11.3 and §11.4), so wire the minter first, then `enable()` the gate. An unset or repoint makes
+   the old gate refuse new locks on its own. The five predecessor suites are copied as
    `test/BatchNFTMinterNudgeDiscountLockable{,Boost,Buy,Stream,Invariant}.t.sol` and run with the
    gate unset to prove that.
 2. **`authorize` inside `batchMint`.** In §9.5 steps 5 + 6, after the flush and the metered credit
@@ -1236,12 +1239,17 @@ opposite, which was false.
 - at least one index is accepted (`StepLock__NoAcceptedIndices`);
 - `min > 0` and `(max - min) * 10_000 <= maxPriceSpreadBps * min` (`StepLock__PriceSpread`);
 - the step price `configs(minter.dispatcherIndex()).price` is strictly above `max * 1e12`
-  (`StepLock__NoMargin`).
+  (`StepLock__NoMargin`);
+- last, the minter consults this gate: `minter.lockGate() == address(this)`, else
+  `StepLock__NotActiveGate(active)` (story 039, `pns29m1`). Call `setLockGate(gate)` on the minter
+  before `enable()`.
 
 The protocol NFTs are priced in USDC (6 dp) and the step in USDS (18 dp), hence the `1e12`
 normalisation. The scale is a constant: re-pointing a protocol index to a dispatcher with other
-prime-token decimals would need a new gate. The check runs only at `enable()`, never on `lock`; a
-`disable()` / `enable()` cycle re-checks.
+prime-token decimals would need a new gate. The price checks run only at `enable()`, never on
+`lock`; a `disable()` / `enable()` cycle re-checks. The active-gate check is the exception: it runs
+at `enable()` and on every `lock` (§11.4). `disable()` is never checked, so an unwired gate can
+always be switched off.
 
 ### 11.4 Admin state never bricks the minter
 
@@ -1250,13 +1258,31 @@ only) or disabling the gate stops new locks but keeps enforcing a live lock and 
 through otherwise. To stop all batches, pause the minter; to drop lock enforcement, `clearLock()` or
 `setLockGate(address(0))` on the minter.
 
+**Unset and repoint (story 039, audit run 29 M-01 `pns29m1`).** Before story 039 the gate never
+checked that the minter consults it: after `setLockGate(address(0))` or a repoint to a new gate, the
+old gate stayed enabled and kept burning NFTs for reservations nobody enforced, and the next public
+batch took the reserved steps. Now `lock()` reverts `StepLock__NotActiveGate(active)` unless
+`minter.lockGate() == address(this)`, checked right after `enabled` (so `StepLock__NotEnabled` takes
+precedence) and before any state change or burn. An unset or repoint therefore makes the old gate
+refuse new locks on its own. `authorize` carries no such check: the minter only ever calls its active
+gate.
+
+- **Good practice:** still `disable()` (or `pause()`) the old gate when unwiring it, so its own state
+  says it is closed and front-ends reading `enabled()` / `paused()` stop offering it.
+- **Stale-lock caveat:** a lock the old gate recorded BEFORE the unset/repoint stays recorded there.
+  The new gate does not enforce it, so its holder's reservation is lost; and if the minter is later
+  pointed BACK to the old gate, that record is enforced again (it may lock out the public, or lapse,
+  against the pot at that time). Resolve any live lock first, through the holder's claim or
+  `clearLock()`, before unwiring a gate.
+
 ### 11.5 Parameters
 
 All owner parameters are constructor arguments (no silent defaults): accepted indices (rejecting
 0 and the step index), `maxReservedSteps` (below `maxFreePerBatch`; lowering it keeps an existing
 reservation but blocks extension), `maxPriceSpreadBps`. The plan's D1 values are 1/2/3, 10 and 10;
-the phStaging2 deploy scripts pass them. Runtime size in this repo's build (optimizer off): 10,778
-bytes.
+the phStaging2 deploy scripts pass them. Runtime size in this repo's build (optimizer off): 11,335
+bytes after story 039's active-gate check (10,778 before); 8,050 bytes with
+`--optimize --optimizer-runs 10000 --via-ir`.
 
 ## 12. NudgeStreamerV2 (story 038)
 

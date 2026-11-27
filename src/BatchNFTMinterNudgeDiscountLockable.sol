@@ -253,7 +253,9 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
 
     /// @notice Step-lock gate (story 036). Owner-set, trusted. `address(0)` means "no lock":
     ///         `authorize` is not called and the lock cap is `type(uint256).max`, so the batch is
-    ///         exactly the predecessor's.
+    ///         exactly the predecessor's. A `StepLockGate` reads this getter (through
+    ///         `IStepLockMinter.lockGate()`) and refuses `lock()` / `enable()` unless it names that
+    ///         gate (story 039, audit run 29 M-01 `pns29m1`).
     IStepLockGate public lockGate;
 
     /// @notice METERED pot (story 038, audit run 29 H-01 `pns29h1`): discount-token inflow
@@ -689,6 +691,12 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
 
     /// @notice Set the step-lock gate (story 036). `address(0)` is allowed and switches locking
     ///         off. Stays callable while paused, like the other admin setters.
+    /// @dev    Story 039 (`pns29m1`): an unset or repoint makes the OLD gate refuse new locks on
+    ///         its own (`StepLock__NotActiveGate`), and a new gate cannot be `enable()`d until it
+    ///         is set here, so wire first, then enable. Good practice is still to `disable()` /
+    ///         `pause()` the old gate. Resolve any live lock on the old gate first (the holder's
+    ///         claim, or its `clearLock()`): the new gate does not enforce it, and pointing back to
+    ///         the old gate later re-enforces any lock it still records.
     function setLockGate(address newGate) external onlyOwner {
         emit LockGateSet(address(lockGate), newGate);
         lockGate = IStepLockGate(newGate);

@@ -17,4 +17,12 @@ interface IStepLockMinter {
 
     /// @notice The NFTMinterV2 index the minter batch-mints (the "step" index, 4 on mainnet).
     function dispatcherIndex() external view returns (uint256);
+
+    /// @notice The gate the minter currently consults (`address(0)` when locking is off).
+    ///         Story 039 (audit run 29 M-01 `pns29m1`): `StepLockGate.lock()` and `enable()` revert
+    ///         `StepLock__NotActiveGate` unless this equals the gate's own address, so a gate the
+    ///         minter no longer consults (unset or repointed) refuses to burn NFTs for a reservation
+    ///         nobody would enforce. The minter's auto-getter for `IStepLockGate public lockGate`
+    ///         ABI-encodes an address, so it satisfies this signature.
+    function lockGate() external view returns (address);
 }

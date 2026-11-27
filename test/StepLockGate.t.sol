@@ -18,7 +18,8 @@ import {MockERC1155} from "./mocks/MockERC1155.sol";
 /// @title StepLockGate — unit tests (story 037)
 ///
 /// Design source: phase-2-staging `docs/NudgeLock/step-lock-plan.md` (master @ 2065774) §3.1, §3.3,
-/// §5, §6. The minter is a settable mock (`potSteps`, `maxFreePerBatch`, `dispatcherIndex`); the
+/// §5, §6. The minter is a settable mock (`potSteps`, `maxFreePerBatch`, `dispatcherIndex`,
+/// `lockGate` — wired to `gate` in `setUp`, story 039); the
 /// NFTMinterV2 is a burnable mock mirroring the real burner gate (no approval, no pause check).
 /// Integration with the real lockable minter lives in `StepLockGateIntegration.t.sol`.
 contract StepLockGateTest is Test {
@@ -72,6 +73,8 @@ contract StepLockGateTest is Test {
         batch = new MockStepLockMinter(MAX_FREE, STEP_INDEX);
         gate = _deploy(_indices123(), MAX_RESERVED, SPREAD_BPS);
         nftMinter.setAuthorizedBurner(address(gate), true);
+        // Story 039: the minter must consult this gate for `enable()` / `lock()` to pass.
+        batch.setLockGate(address(gate));
 
         vm.prank(owner);
         gate.setPauser(pauser);
@@ -766,6 +769,88 @@ contract StepLockGateTest is Test {
         _lock(alice, 3, 1);
         (address holder,) = _lockState();
         assertEq(holder, alice);
+    }
+
+    // =====================================================================
+    // 11b. Active-gate binding (story 039, audit run 29 M-01 `pns29m1`)
+    // =====================================================================
+
+    function test_Enable_unwiredGate_revertsNotActiveGateZero() public {
+        batch.setLockGate(address(0));
+        vm.prank(owner);
+        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__NotActiveGate.selector, address(0)));
+        gate.enable();
+        assertFalse(gate.enabled());
+    }
+
+    function test_Enable_repointedGate_revertsNotActiveGateOther() public {
+        StepLockGate other = _deploy(_indices123(), MAX_RESERVED, SPREAD_BPS);
+        batch.setLockGate(address(other));
+        vm.prank(owner);
+        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__NotActiveGate.selector, address(other)));
+        gate.enable();
+        assertFalse(gate.enabled());
+    }
+
+    function test_Lock_afterUnsetOrRepoint_revertsNotActiveGate_burnsNothing() public {
+        _enable();
+        uint256[6] memory before = _balances(alice);
+
+        // Unset: the minter no longer consults any gate.
+        batch.setLockGate(address(0));
+        assertTrue(gate.enabled(), "gate left enabled");
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__NotActiveGate.selector, address(0)));
+        gate.lock(1, 3);
+        _assertBalancesEq(_balances(alice), before, "unset: nothing burned");
+        (address holder, uint256 reserved) = _lockState();
+        assertEq(holder, address(0), "unset: no lock recorded");
+        assertEq(reserved, 0);
+
+        // Repoint: the minter consults another gate.
+        StepLockGate other = _deploy(_indices123(), MAX_RESERVED, SPREAD_BPS);
+        batch.setLockGate(address(other));
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__NotActiveGate.selector, address(other)));
+        gate.lock(1, 3);
+        _assertBalancesEq(_balances(alice), before, "repoint: nothing burned");
+        (holder, reserved) = _lockState();
+        assertEq(holder, address(0), "repoint: no lock recorded");
+        assertEq(reserved, 0);
+
+        // Re-wired: locking works again.
+        batch.setLockGate(address(gate));
+        _lock(alice, 1, 3);
+        (holder, reserved) = _lockState();
+        assertEq(holder, alice);
+        assertEq(reserved, 3);
+    }
+
+    function test_Disable_worksOnUnwiredGate() public {
+        _enable();
+        batch.setLockGate(address(0));
+        vm.expectEmit(address(gate));
+        emit Disabled();
+        vm.prank(owner);
+        gate.disable();
+        assertFalse(gate.enabled());
+    }
+
+    function test_Lock_notEnabledTakesPrecedenceOverNotActiveGate() public {
+        batch.setLockGate(address(0));
+        vm.prank(alice);
+        vm.expectRevert(StepLockGate.StepLock__NotEnabled.selector);
+        gate.lock(1, 1);
+
+        // Also after enable → unset → disable.
+        batch.setLockGate(address(gate));
+        _enable();
+        batch.setLockGate(address(0));
+        vm.prank(owner);
+        gate.disable();
+        vm.prank(alice);
+        vm.expectRevert(StepLockGate.StepLock__NotEnabled.selector);
+        gate.lock(1, 1);
     }
 
     // =====================================================================
