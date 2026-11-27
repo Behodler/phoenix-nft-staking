@@ -798,4 +798,323 @@ contract NudgeStreamerV2Test is Test {
         assertEq(_total(address(bm2), address(token)), outB, "minter B counter == receipts");
         assertEq(outA + outB + token.balanceOf(address(streamer)), minted, "conservation");
     }
+
+    // =====================================================================
+    // Story 040 (audit run 30 M-01 pns30m1, guards b/d; also pns30l1):
+    // restart minimum, hasStream registry flag, owner rescues.
+    // =====================================================================
+
+    event MinRestartSet(address indexed token, uint256 minRestart);
+    event StreamRescued(address indexed batchMinter, address indexed token, address indexed to, uint256 amount);
+    event ERC20Rescued(address indexed token, address indexed to, uint256 amount);
+
+    uint256 internal constant MIN_RESTART = 1e6; // 1 USDC in native units
+    address internal rescueTo = makeAddr("rescueTo");
+
+    function _setMinRestart(address tok, uint256 amount) internal {
+        vm.prank(owner);
+        streamer.setMinRestart(tok, amount);
+    }
+
+    function _rate() internal view returns (uint256 rate) {
+        (,, rate,) = _streamState(address(batchMinter), address(token));
+    }
+
+    function _buffer() internal view returns (uint256 buffer) {
+        (, buffer,,) = _streamState(address(batchMinter), address(token));
+    }
+
+    // ---- guard (b): restart minimum ----
+
+    function test_minRestart_defaultsToZero() public view {
+        assertEq(streamer.minRestart(address(token)), 0);
+    }
+
+    function test_setMinRestart_ownerOnlyAndEmits() public {
+        vm.prank(notOwner);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, notOwner));
+        streamer.setMinRestart(address(token), MIN_RESTART);
+
+        vm.expectEmit(true, false, false, true, address(streamer));
+        emit MinRestartSet(address(token), MIN_RESTART);
+        _setMinRestart(address(token), MIN_RESTART);
+        assertEq(streamer.minRestart(address(token)), MIN_RESTART);
+    }
+
+    function test_collectNudge_subMinimumDepositCreditsBufferWithoutRestart() public {
+        _register(DURATION);
+        _setMinRestart(address(token), MIN_RESTART);
+        _donate(10e6); // >= min: starts the stream, rate = 1e4/s
+        uint256 rateBefore = _rate();
+        assertEq(rateBefore, (10e6 * PRECISION) / DURATION);
+
+        vm.warp(block.timestamp + 100); // 1e6 accrued
+        uint256 heldBefore = token.balanceOf(address(streamer));
+        _donate(MIN_RESTART - 1);
+
+        assertEq(_rate(), rateBefore, "sub-minimum deposit does not restart the window");
+        assertEq(_buffer(), 10e6 - 1e6 + (MIN_RESTART - 1), "sub-minimum deposit credited in full");
+        assertEq(token.balanceOf(address(batchMinter)), 1e6, "accrued still settled at the old rate");
+        assertEq(
+            token.balanceOf(address(streamer)), heldBefore - 1e6 + (MIN_RESTART - 1), "deposit pulled in full"
+        );
+    }
+
+    function test_collectNudge_atMinimumDepositRestarts() public {
+        _register(DURATION);
+        _setMinRestart(address(token), MIN_RESTART);
+        _donate(10e6);
+        vm.warp(block.timestamp + 100);
+        _donate(MIN_RESTART);
+
+        assertEq(_buffer(), 10e6, "9e6 remainder + 1e6 deposit");
+        assertEq(_rate(), (10e6 * PRECISION) / DURATION, "rate recomputed over a fresh window");
+    }
+
+    function test_collectNudge_subMinimumDepositStartsIdleStream() public {
+        _register(DURATION);
+        _setMinRestart(address(token), MIN_RESTART);
+        assertEq(_rate(), 0);
+
+        _donate(5e5);
+
+        assertEq(_buffer(), 5e5);
+        assertEq(_rate(), (5e5 * PRECISION) / DURATION, "rewardPerSecond == 0 escape starts the stream");
+    }
+
+    function test_collectNudge_subMinimumDepositRestartsDrainedStream() public {
+        _register(DURATION);
+        _setMinRestart(address(token), MIN_RESTART);
+        _donate(10e6);
+        vm.warp(block.timestamp + DURATION + 1);
+        vm.prank(address(batchMinter));
+        streamer.pullPendingStream(address(token));
+        assertEq(_buffer(), 0, "fully drained");
+        assertEq(_rate(), (10e6 * PRECISION) / DURATION, "stale non-zero rate survives the drain");
+
+        _donate(5e5);
+
+        assertEq(_buffer(), 5e5);
+        assertEq(_rate(), (5e5 * PRECISION) / DURATION, "empty-buffer escape restarts over a fresh window");
+
+        // Releases over the full window, not at the stale rate.
+        vm.warp(block.timestamp + DURATION / 2);
+        assertEq(streamer.pendingStream(address(batchMinter), address(token)), 25e4);
+    }
+
+    function test_collectNudge_drainedButUnsettledStreamRestartsOnSubMinimumDeposit() public {
+        // The drain happens inside collectNudge's own _settle; bufferBeforeDeposit is measured after it.
+        _register(DURATION);
+        _setMinRestart(address(token), MIN_RESTART);
+        _donate(10e6);
+        vm.warp(block.timestamp + DURATION + 1);
+
+        _donate(5e5);
+
+        assertEq(token.balanceOf(address(batchMinter)), 10e6, "old buffer settled first");
+        assertEq(_buffer(), 5e5);
+        assertEq(_rate(), (5e5 * PRECISION) / DURATION);
+    }
+
+    function test_minRestart_isPerToken() public {
+        MockERC20 token2 = new MockERC20("Reward2", "RW2");
+        batchMinter.setNudge(address(token2), true);
+        vm.startPrank(owner);
+        streamer.registerStream(address(batchMinter), address(token), DURATION);
+        streamer.registerStream(address(batchMinter), address(token2), DURATION);
+        streamer.setMinRestart(address(token), MIN_RESTART);
+        vm.stopPrank();
+
+        token2.mint(address(donor), 10e6 + 1);
+        donor.donate(address(streamer), address(batchMinter), address(token2), 10e6);
+        vm.warp(block.timestamp + 100);
+        donor.donate(address(streamer), address(batchMinter), address(token2), 1);
+
+        assertEq(streamer.minRestart(address(token2)), 0);
+        (, uint256 buffer2, uint256 rate2,) = _streamState(address(batchMinter), address(token2));
+        assertEq(buffer2, 9e6 + 1);
+        assertEq(rate2, ((9e6 + 1) * PRECISION) / DURATION, "token2 still restarts on every deposit");
+    }
+
+    /// pns30l1: repeated 1-wei collectNudge calls no longer stretch the release once a
+    /// restart minimum is set; the control (minRestart == 0) shows the stretch.
+    function test_restartGrief_hourlyDustNoLongerStretchesRelease() public {
+        uint256 window = 10 days;
+        uint256 funded = 1000e6;
+
+        uint256 leftWithMin = _runHourlyGrief(window, funded, MIN_RESTART);
+        uint256 leftControl = _runHourlyGrief(window, funded, 0);
+
+        // With the minimum: the buffer empties on the original schedule. The only residue is the
+        // griefer's own 1-wei deposits plus floor dust, far below 0.01% of the funded amount.
+        assertLt(leftWithMin, funded / 10_000, "stream ends on its original schedule");
+        // Control: every hourly restart re-spreads the remainder over a full window, so roughly
+        // (1 - 1/240)^240 ~ 1/e of the buffer is still undistributed when the window ends.
+        assertGt(leftControl, (funded * 30) / 100, "control: restarts stretch the release");
+    }
+
+    function _runHourlyGrief(uint256 window, uint256 funded, uint256 minRestart_) internal returns (uint256) {
+        NudgeStreamerV2 s = new NudgeStreamerV2(owner);
+        MockWhitelistBatchMinterV2 bm = new MockWhitelistBatchMinterV2();
+        bm.setNudge(address(token), true);
+        vm.startPrank(owner);
+        s.registerStream(address(bm), address(token), window);
+        s.setMinRestart(address(token), minRestart_);
+        vm.stopPrank();
+
+        token.mint(address(donor), funded);
+        donor.donate(address(s), address(bm), address(token), funded);
+
+        uint256 start = block.timestamp;
+        uint256 hours_ = window / 1 hours;
+        for (uint256 i = 1; i <= hours_; i++) {
+            vm.warp(start + i * 1 hours);
+            token.mint(address(this), 1);
+            token.approve(address(s), 1);
+            s.collectNudge(address(bm), address(token), 1);
+        }
+        vm.warp(start + window + 1);
+        bm.pull(s, address(token));
+        (, uint256 left,,) = s.streams(address(bm), address(token));
+        vm.warp(start); // keep the next run on the same clock
+        return left;
+    }
+
+    // ---- registry flag ----
+
+    function test_hasStream_setByRegisterStream() public {
+        assertFalse(streamer.hasStream(address(token)), "false before registration");
+        _register(DURATION);
+        assertTrue(streamer.hasStream(address(token)), "true after registration");
+    }
+
+    // ---- guard (d): rescueFromStream ----
+
+    function test_rescueFromStream_settlesAccruedFirstAndKeepsRate() public {
+        _register(DURATION);
+        _donate(10e6);
+        uint256 rateBefore = _rate();
+        vm.warp(block.timestamp + 100); // 1e6 accrued
+
+        vm.expectEmit(true, true, true, true, address(streamer));
+        emit StreamRescued(address(batchMinter), address(token), rescueTo, 2e6);
+        vm.prank(owner);
+        streamer.rescueFromStream(address(batchMinter), address(token), rescueTo, 2e6);
+
+        assertEq(token.balanceOf(address(batchMinter)), 1e6, "minter paid what had accrued");
+        assertEq(_total(address(batchMinter), address(token)), 1e6, "totalStreamed advanced by the settle only");
+        assertEq(token.balanceOf(rescueTo), 2e6, "rescued amount delivered");
+        assertEq(_buffer(), 10e6 - 1e6 - 2e6, "buffer reduced by the rescue");
+        assertEq(_rate(), rateBefore, "no rate recompute: the stream just ends sooner");
+        assertEq(token.balanceOf(address(streamer)), _buffer(), "custody matches the buffer");
+    }
+
+    function test_rescueFromStream_revertsAboveBuffer() public {
+        _register(DURATION);
+        _donate(10e6);
+        vm.warp(block.timestamp + 100); // after settle the buffer is 9e6
+        vm.expectRevert(abi.encodeWithSelector(NudgeStreamerV2.NudgeStreamer__ExceedsBuffer.selector, 9e6 + 1, 9e6));
+        vm.prank(owner);
+        streamer.rescueFromStream(address(batchMinter), address(token), rescueTo, 9e6 + 1);
+    }
+
+    function test_rescueFromStream_revertsOnZeroRecipient() public {
+        _register(DURATION);
+        _donate(10e6);
+        vm.expectRevert(NudgeStreamerV2.NudgeStreamer__ZeroRecipient.selector);
+        vm.prank(owner);
+        streamer.rescueFromStream(address(batchMinter), address(token), address(0), 1);
+    }
+
+    function test_rescueFromStream_revertsForNonOwner() public {
+        _register(DURATION);
+        _donate(10e6);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, notOwner));
+        vm.prank(notOwner);
+        streamer.rescueFromStream(address(batchMinter), address(token), rescueTo, 1);
+    }
+
+    function test_rescueFromStream_refusesOwnerAsRecipient() public {
+        _register(DURATION);
+        _donate(10e6);
+        vm.expectRevert(NudgeStreamerV2.NudgeStreamer__RecipientIsOwner.selector);
+        vm.prank(owner);
+        streamer.rescueFromStream(address(batchMinter), address(token), owner, 1);
+    }
+
+    function test_rescueFromStream_cannotTouchSiblingStream() public {
+        MockWhitelistBatchMinterV2 bm2 = new MockWhitelistBatchMinterV2();
+        bm2.setNudge(address(token), true);
+        vm.startPrank(owner);
+        streamer.registerStream(address(batchMinter), address(token), DURATION);
+        streamer.registerStream(address(bm2), address(token), DURATION);
+        vm.stopPrank();
+        token.mint(address(donor), 20e6);
+        donor.donate(address(streamer), address(batchMinter), address(token), 10e6);
+        donor.donate(address(streamer), address(bm2), address(token), 10e6);
+
+        vm.prank(owner);
+        streamer.rescueFromStream(address(batchMinter), address(token), rescueTo, 10e6);
+
+        // A rescue above the named buffer is refused, so the sibling's backing is unreachable.
+        vm.expectRevert(abi.encodeWithSelector(NudgeStreamerV2.NudgeStreamer__ExceedsBuffer.selector, 1, 0));
+        vm.prank(owner);
+        streamer.rescueFromStream(address(batchMinter), address(token), rescueTo, 1);
+
+        vm.warp(block.timestamp + DURATION);
+        vm.prank(address(bm2));
+        streamer.pullPendingStream(address(token));
+        assertEq(token.balanceOf(address(bm2)), 10e6, "sibling stream pays out in full");
+
+        vm.prank(address(batchMinter));
+        streamer.pullPendingStream(address(token));
+        assertEq(token.balanceOf(address(batchMinter)), 0, "rescued stream has nothing left");
+    }
+
+    // ---- guard (d): rescueERC20 ----
+
+    function test_rescueERC20_revertsForStreamedToken() public {
+        _register(DURATION);
+        token.mint(address(streamer), 1e6);
+        vm.expectRevert(abi.encodeWithSelector(NudgeStreamerV2.NudgeStreamer__StreamedToken.selector, address(token)));
+        vm.prank(owner);
+        streamer.rescueERC20(IERC20(address(token)), rescueTo, 1e6);
+    }
+
+    function test_rescueERC20_succeedsForUnstreamedToken() public {
+        MockERC20 stray = new MockERC20("Stray", "STR");
+        stray.mint(address(streamer), 5e6);
+
+        vm.expectEmit(true, true, false, true, address(streamer));
+        emit ERC20Rescued(address(stray), rescueTo, 5e6);
+        vm.prank(owner);
+        streamer.rescueERC20(IERC20(address(stray)), rescueTo, 5e6);
+
+        assertEq(stray.balanceOf(rescueTo), 5e6);
+        assertEq(stray.balanceOf(address(streamer)), 0);
+    }
+
+    function test_rescueERC20_refusesOwnerAsRecipient() public {
+        MockERC20 stray = new MockERC20("Stray", "STR");
+        stray.mint(address(streamer), 5e6);
+        vm.expectRevert(NudgeStreamerV2.NudgeStreamer__RecipientIsOwner.selector);
+        vm.prank(owner);
+        streamer.rescueERC20(IERC20(address(stray)), owner, 5e6);
+    }
+
+    function test_rescueERC20_revertsOnZeroRecipient() public {
+        MockERC20 stray = new MockERC20("Stray", "STR");
+        stray.mint(address(streamer), 5e6);
+        vm.expectRevert(NudgeStreamerV2.NudgeStreamer__ZeroRecipient.selector);
+        vm.prank(owner);
+        streamer.rescueERC20(IERC20(address(stray)), address(0), 5e6);
+    }
+
+    function test_rescueERC20_revertsForNonOwner() public {
+        MockERC20 stray = new MockERC20("Stray", "STR");
+        stray.mint(address(streamer), 5e6);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, notOwner));
+        vm.prank(notOwner);
+        streamer.rescueERC20(IERC20(address(stray)), rescueTo, 5e6);
+    }
 }
