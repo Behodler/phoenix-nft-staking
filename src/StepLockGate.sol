@@ -23,8 +23,18 @@ import {IStepLockMinter} from "./interfaces/IStepLockMinter.sol";
 ///
 ///         `potSteps` is the minter's METERED figure (story 038, audit run 29 H-01 `pns29h1`):
 ///         `min(streamedPotUSDC, pot)`, counting only USDC delivered by `NudgeStreamerV2`'s linear
-///         release. A direct transfer to the minter funds batches but never advances a lapse, so
-///         a lock can be live while the raw pot holds many more steps than `reserved`.
+///         release. A direct transfer to the minter never advances a lapse in the transaction it
+///         lands.
+///
+///         Story 041 (audit run 30 M-01 `pns30m1`): `lock()` first calls `minter.sweepUnmetered()`,
+///         which pushes any unmetered pot of one step or more into the stream, so it is metered
+///         back out to the public and makes the lock lapse on schedule rather than freezing under
+///         it. It then checks admission against the RAW pot as a backstop
+///         (`minter.rawPotSteps() > reserved` reverts `StepLock__WouldBeLapsed(raw, reserved)`), so
+///         no lock is born over steps the metered lapse test cannot see, even when the sweep is
+///         skipped (no streamer, unregistered stream, sub-step remainder). Lapse (`authorize`)
+///         stays on the metered figure, so a donation still cannot force a lapse and be recaptured
+///         in one transaction (H-01 stays closed).
 ///
 ///         The gate holds nothing: burning happens at deposit, with no escrow and no refund. A
 ///         holder who never claims loses the burned NFTs; their steps go to the public at lapse.
@@ -197,6 +207,13 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, IPau
     ///         state change or burn, the gate requires `minter.lockGate() == address(this)` and
     ///         otherwise reverts `StepLock__NotActiveGate(active)` (story 039, `pns29m1`): a gate the
     ///         minter no longer consults must not burn NFTs for an unenforced reservation.
+    ///
+    ///         Story 041 (`pns30m1`): after the index/steps checks the gate calls
+    ///         `minter.sweepUnmetered()` (never reverts; unmetered pot of a step or more goes to the
+    ///         stream), then reads `potSteps()`. Admission then requires BOTH the raw-pot backstop
+    ///         (`rawPotSteps() <= reserved`, else `StepLock__WouldBeLapsed(raw, reserved)`) and the
+    ///         existing metered check. Reentrancy chain: gate guard -> minter guard -> streamer
+    ///         guard; nothing calls back into the gate.
     /// @param  index Accepted protocol NFT index to burn.
     /// @param  steps Steps to reserve (`steps * NFTS_PER_STEP` NFTs burned).
     function lock(uint256 index, uint256 steps) external whenNotPaused nonReentrant {
@@ -206,6 +223,9 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, IPau
         if (!acceptedIndex[index]) revert StepLock__IndexNotAccepted(index);
         if (steps == 0) revert StepLock__ZeroSteps();
 
+        // Story 041 (`pns30m1`, mitigation 1): sweep unmetered pot into the stream BEFORE the pot
+        // read, so the raw and metered pots agree to within one step.
+        minter.sweepUnmetered();
         uint256 p = minter.potSteps();
         Lock memory l = _lock;
         bool extending;
@@ -224,6 +244,12 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, IPau
         if (reserved > maxReserved) revert StepLock__ExceedsMaxReserved(reserved, maxReserved);
         uint256 maxFree = minter.maxFreePerBatch();
         if (reserved >= maxFree) revert StepLock__ExceedsMaxFreePerBatch(reserved, maxFree);
+        {
+            // Story 041 (`pns30m1`, mitigation 2 backstop): the RAW pot decides whether a
+            // reservation may be born. `authorize` is unchanged: lapse stays metered.
+            uint256 raw = minter.rawPotSteps();
+            if (raw > reserved) revert StepLock__WouldBeLapsed(raw, reserved);
+        }
         if (p > reserved) revert StepLock__WouldBeLapsed(p, reserved);
 
         _lock = Lock({holder: msg.sender, reserved: reserved});

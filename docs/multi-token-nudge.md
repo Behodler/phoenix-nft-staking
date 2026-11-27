@@ -1117,6 +1117,13 @@ and frozen and is not modified. Everything in §9 applies unchanged except as li
    lock-unaware, so existing off-chain consumers are unaffected; a lock-aware UI uses
    `previewBatchFor`. Because the lock cap never moves the overflow, `previewBoost().boost` is
    still the `quotedBoost` to pass for a holder (its `reservedUSDC` is the unlocked figure).
+6. **`sweepUnmetered()` and `rawPotSteps()`** (story 041, audit run 30 M-01 `pns30m1`; both on
+   `IStepLockMinter`). `sweepUnmetered()` (permissionless, `nonReentrant`, never reverts) moves any
+   unmetered pot of one step or more into the `NudgeStreamerV2` stream; `batchMint` runs the same
+   private helper first, after input validation and the payment-path resolution and before the
+   flush and the pull (load-bearing ordering **(h)**). The previews model it with the same
+   predicate. `rawPotSteps()` is `potSteps()` without the metered `min`, over the unswept pot: the
+   gate's admission backstop. See §11.1.
 
 ### 10.2 Holder-batch reservation (decision D3)
 
@@ -1156,9 +1163,13 @@ directly.
 ### 10.5 Size
 
 Runtime size under phStaging2's build profile (solc 0.8.20, optimizer on, 10,000 runs, via_ir):
-20,617 bytes at story 036, **21,743 bytes after story 038's metered pot**, against the EIP-170
-limit of 24,576 (the predecessor measures 19,258 with the same command). `NudgeStreamerV2`
-measures 3,291 bytes (V1: 3,211). This repo's own `foundry.toml` stays on legacy codegen with the optimizer off.
+20,617 bytes at story 036, 21,743 bytes after story 038's metered pot, and **22,842 bytes after
+story 041's sweep (`sweepUnmetered`, the shared sweep predicate, the sweep-modelling previews and the
+`rawPotSteps` view)**, against the EIP-170 limit of 24,576 (1,734 bytes of margin; the predecessor
+measures 19,258 with the same command). `NudgeStreamerV2` measured 3,291 bytes at story 038 (V1:
+3,211) and 4,523 bytes after story 040's restart minimum and rescues. `StepLockGate` measures 8,600
+bytes. Measured with `forge build --sizes --optimize --optimizer-runs 10000 --via-ir`. This repo's
+own `foundry.toml` stays on legacy codegen with the optimizer off.
 
 ## 11. StepLockGate (story 037)
 
@@ -1178,23 +1189,62 @@ through `NudgeStreamerV2`'s linear release (§12), whoever triggered the settle.
 counted the raw balance, so a contract could `transfer` USDC to the minter and `batchMint` in one
 transaction, lapse a live lock and mint every step the holder had reserved. Now:
 
-- Direct transfers **fund** batches (the holder's claim and later public batches pay from the raw
-  pot) but **never advance a lapse**. A non-holder's `transfer + batchMint` in one transaction
-  reverts `StepLock__Locked(holder, reserved)` (`0x6c799e2d`); pinned by
-  `test/StepLockGateH01Regression.t.sol`.
+- Direct transfers **never advance a lapse in the transaction they land**. A non-holder's
+  `transfer + batchMint` in one transaction reverts `StepLock__Locked(holder, reserved)`
+  (`0x6c799e2d`); pinned by `test/StepLockGateH01Regression.t.sol`. (Story 041: the transfer is
+  swept into the stream at that batch's entry, then the whole transaction reverts with it.)
 - The only accepted sniping race is the **natural** one: once the streamed pot passes `reserved`
   by one whole step (the grace step), the public, the former holder included, may mint the whole
   pot. A large real `collectNudge` deposit raises the stream rate and so speeds the metered lapse;
   that is metered, costly (the deposit funds the pot for others) and accepted.
-- A lock can be live while the **raw** pot holds many more steps than `reserved` (e.g. after a
-  donation). The public waits for the metered lapse; the owner can `clearLock()` or rescue the
-  unreserved pot. Accepted.
+- **Direct transfers are public subsidy delivered over the stream window** (story 041, audit run
+  30 M-01 `pns30m1` / F-01 `pns30f1`; amends story 038, which accepted "the owner can `clearLock()`
+  or rescue the unreserved pot"). Story 038 left unmetered USDC (a gift, the remainder of a
+  metered-first rescue, a `setDiscountToken` reset, streamer-switch residue) sitting in the raw pot,
+  where the gate could not see it: one burned NFT could then lock the public out of an arbitrarily
+  large pot until the stream metered `reserved + 1` steps, which never happens with an empty stream
+  buffer. Now the minter keeps one notion of pot. `sweepUnmetered()` pushes any unmetered excess
+  into the `NudgeStreamerV2` discount-token stream with `collectNudge`, where it is metered back out
+  to the public. It runs at the entry of every `batchMint` (before the flush and before the
+  payment pull, so a payment token equal to the discount token is never streamed) and at the start
+  of every `lock()`, and anyone may call it. A larger unmetered pot therefore makes the next lock
+  lapse **sooner**, instead of freezing under it.
+  - **Fixed one-step floor.** Excess worth less than one step (`netUSD(excess) < P0`, net of the
+    PSM `tin`) is left in place; it cannot support a lock on its own. The floor is not
+    owner-configurable. A swept deposit below the streamer's `minRestart` (story 040) is credited
+    without restarting the window and simply extends the stream.
+  - **Skip, never revert.** No streamer, no discount token, an unregistered stream, no excess, or an
+    unpriceable step: the sweep is a no-op, so it can never brick `batchMint` or `lock()`.
+  - **Previews model the sweep.** `previewBatch`, `previewBoost` and `previewBatchFor` use the
+    metered pot whenever the sweep would fire (the same predicate), so quotes match outcomes.
+  - **Mistaken transfers** are swept on the next batch or lock and refunded from the streamer with
+    `NudgeStreamerV2.rescueFromStream` (story 040), **never to the owner**. The minter's
+    `rescueERC20` is no longer the remedy for a lock taken over an unmetered pot: after a sweep
+    there is no unmetered pot. A `rescueFromStream` while a lock is live shrinks the buffer the
+    lapse depends on and so extends that lock; prefer `clearLock()` first.
+  - `setDiscountToken` with the **current** token is a no-op (it used to zero `streamedPotUSDC`,
+    so the next sweep re-streamed the whole pot and delayed the subsidy by a window).
+- **Raw-pot admission backstop** (story 041, mitigation 2). After the sweep, `lock()` also refuses
+  a reservation below the minter's **raw** whole steps: `rawPotSteps() > reserved` reverts
+  `StepLock__WouldBeLapsed(raw, reserved)`, before the existing metered check. `rawPotSteps()` is
+  `potSteps()` without the metered `min`, over the unswept pot (unreserved balance plus the
+  un-flushed stream). With the sweep in place it almost never fires; it holds when the sweep is
+  skipped (no streamer, an unregistered stream, or a sub-step remainder that floor rounding lifts
+  over a step boundary). It applies to extensions too. Lapse (`authorize`) is unchanged and stays
+  metered, so H-01 stays closed: forcing a lapse within time `t` costs roughly
+  `(reserved + 1) * stepUSDC * duration / t` (10-day window, 1-step lock, $10.50 a step: ~$5,000
+  for a 1-hour lapse), and that money goes to the public through the stream buffer, not back to the
+  searcher. Pinned by `test/StepLockGateSweepRegression.t.sol` (the run-30 PoC with its exploit
+  assertions flipped, the cost bound, the guards, and the backstop alone reproducing the finding's
+  `WouldBeLapsed(19, 1)` / `WouldBeLapsed(20, 1)` validator results).
 - With the minter's `nudgeStreamer` unset the metered pot only shrinks, so a live lock cannot
-  lapse naturally; `clearLock()` is the exit.
+  lapse naturally; `clearLock()` is the exit. The sweep is skipped then, and the raw-pot backstop
+  stops a new lock being born over unmetered steps.
 
-`lock()` reads the minter's
-`potSteps()` view (which includes the un-flushed stream); `authorize` uses the post-flush figure the
-minter passes. §10 pins the two equal.
+`lock()` calls `minter.sweepUnmetered()`, then reads the minter's `potSteps()` view (which includes
+the un-flushed stream) and `rawPotSteps()` for the backstop; `authorize` uses the post-flush figure
+the minter passes. §10 pins the two equal. The reentrancy chain on `lock()` is gate guard → minter
+guard → streamer guard; nothing calls back into the gate.
 
 | Call | Live lock | No live lock |
 |---|---|---|
@@ -1315,9 +1365,20 @@ whoever triggers the settle.
   discount-token rescue by `amount`. `buyAndBurn` moves only the reserve and leaves it unchanged.
   `streamedPotUSDC <= availablePotUSDC()` always holds
   (`invariant_StreamedPotNeverExceedsPot`), and the lapse read takes `min()` with the pot anyway.
-- `setDiscountToken` resets `streamedPotUSDC` to 0 and re-checkpoints to the new token.
+- `setDiscountToken` resets `streamedPotUSDC` to 0 and re-checkpoints to the new token. With the
+  current token it is a no-op (story 041, guard (e)).
+- **The sweep (story 041, `pns30m1`).** Unmetered pot `balance - pendingBuyUSDC - metered` of one
+  step or more is deposited into this streamer with `collectNudge(minter, discountToken, excess)`
+  by `sweepUnmetered()` (at `batchMint` entry, at the start of `StepLockGate.lock`, or by anyone).
+  `collectNudge`'s own settle pays the minter first and advances `totalStreamed`, which the minter
+  credits before and after the deposit, so nothing is double-counted. The sweep reads the new
+  `streams(minter, token)` getter (story 040) to skip an unregistered stream rather than revert.
+  Afterwards raw and metered pots differ by less than one step
+  (`invariant_RawMinusMeteredBelowOneStep`). Mistakenly transferred USDC is refunded from the
+  stream buffer with `rescueFromStream` (never to the owner), not from the minter.
 - `setNudgeStreamer` credits whatever the old streamer settled, then checkpoints the new
-  streamer's current `totalStreamed` **without crediting that jump**. It probes the new streamer for
+  streamer's current `totalStreamed` **without crediting that jump** (that jump, and any old-streamer
+  residue, is unmetered pot that the next sweep moves into the new streamer's stream). It probes the new streamer for
   `totalStreamed`, so a V1 `NudgeStreamer` reverts at configuration time rather than inside every
   `batchMint`. `address(0)` stays allowed (streams off).
 

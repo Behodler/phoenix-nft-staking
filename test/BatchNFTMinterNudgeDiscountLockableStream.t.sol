@@ -117,10 +117,13 @@ contract BatchNFTMinterNudgeDiscountLockableStreamTest is NudgeDiscountLockableF
         assertEq(phUSD.balanceOf(recipient), phPending, "phUSD stream flushed and paid as bonus");
         assertEq(kendu.balanceOf(recipient), kPending, "Kendu stream flushed and paid as bonus");
 
-        // And again on the very next (small) batch — no threshold. Top the pot up directly so
-        // the second batch is about the bonus, not about how much USDC one more day streams.
+        // And again on the very next (small) batch — no threshold. Top the USDC stream up so the
+        // second batch is about the bonus, not about how much USDC one more day streams.
+        // Story 041 (`pns30m1`): a DIRECT top-up would now be swept into the stream at batch entry
+        // (with a stream registered, unmetered pot of a step or more never funds the batch it
+        // lands in), so the top-up goes through the streamer: ~27 USDC (~2.7 steps) per day.
+        _donate(address(usdc), 200e6);
         vm.warp(block.timestamp + 1 days);
-        _fundPot(20e6);
         uint256 phPending2 = streamer.pendingStream(address(batch), address(phUSD));
         uint256 kPending2 = streamer.pendingStream(address(batch), address(kendu));
         _batch();

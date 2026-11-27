@@ -392,9 +392,17 @@ contract BatchNFTMinterNudgeDiscountLockableBoostTest is NudgeDiscountLockableFi
         assertEq(boost, 16);
     }
 
+    /// @dev Story 041 (`pns30m1`): with a stream registered, `_quotedSetup`'s DIRECT funding would
+    ///      be swept into the stream at batch entry (and the previews model that), so here the
+    ///      overflow pot is streamed in instead: ~1,000 USDC (~100 P0) over the first 5 days gives
+    ///      overflow 49 or 50 and the same live boost 16, and the next 5 days stream ~1,000 more.
     function test_Quoted_streamInflowAfterPreview_stillSucceedsAtQuote() public {
         NudgeStreamerV2 streamer = _streamSetup();
-        (uint256 total, uint256 paidCost, uint8 boost) = _quotedSetup();
+        _cfg(50, 3, 20);
+        vm.warp(block.timestamp + 5 days);
+        (uint256 total, uint256 paidCost) = _previewTotal();
+        (, uint8 boost,,) = _boost();
+        assertEq(boost, 16);
         vm.warp(block.timestamp + 5 days); // ~1,000 USDC more streams in: the live boost rises
         assertGt(streamer.pendingStream(address(batch), address(usdc)), 0);
         (uint256 overflowNow, uint8 liveNow,,) = _boost();

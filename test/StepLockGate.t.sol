@@ -983,4 +983,93 @@ contract StepLockGateTest is Test {
         vm.expectRevert(StepLockGate.StepLock__NotMinter.selector);
         gate.lock(1, 1);
     }
+
+    // =====================================================================
+    // 14. Story 041 (audit run 30 M-01 `pns30m1`): sweep + raw-pot admission backstop
+    // =====================================================================
+
+    function test_Lock_callsSweepUnmeteredExactlyOnce() public {
+        _enable();
+        assertEq(batch.sweepCalls(), 0);
+        _lock(alice, 1, 2);
+        assertEq(batch.sweepCalls(), 1, "one sweep per lock");
+        _lock(alice, 1, 1); // extension sweeps too
+        assertEq(batch.sweepCalls(), 2);
+    }
+
+    /// @dev `vm.expectCall` counts the call even inside a reverting frame, so a count of 0 proves
+    ///      each early precondition reverts BEFORE the gate reaches the minter's sweep.
+    function test_Lock_noSweepOnEarlyPreconditionRevert() public {
+        // One count-0 expectation covers the whole test (Foundry allows one per call signature).
+        vm.expectCall(address(batch), abi.encodeCall(MockStepLockMinter.sweepUnmetered, ()), 0);
+
+        vm.prank(alice);
+        vm.expectRevert(StepLockGate.StepLock__NotEnabled.selector);
+        gate.lock(1, 1);
+
+        _enable();
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__IndexNotAccepted.selector, WBTC_INDEX));
+        gate.lock(WBTC_INDEX, 1);
+
+        vm.prank(alice);
+        vm.expectRevert(StepLockGate.StepLock__ZeroSteps.selector);
+        gate.lock(1, 0);
+
+        batch.setLockGate(address(0));
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__NotActiveGate.selector, address(0)));
+        gate.lock(1, 1);
+    }
+
+    function test_Lock_sweepCalledExactlyOnce_expectCall() public {
+        _enable();
+        vm.expectCall(address(batch), abi.encodeCall(MockStepLockMinter.sweepUnmetered, ()), 1);
+        _lock(alice, 1, 1);
+    }
+
+    function test_Lock_rawBackstop_rawAboveReserved_revertsWouldBeLapsedRaw() public {
+        _enable();
+        batch.setPotSteps(1); // metered admits a 2-step lock...
+        batch.setRawPotSteps(3); // ...but the raw pot holds 3 whole steps
+        uint256[6] memory before = _balances(alice);
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__WouldBeLapsed.selector, 3, 2));
+        gate.lock(1, 2);
+        _assertBalancesEq(_balances(alice), before, "nothing burned");
+        (address holder,) = _lockState();
+        assertEq(holder, address(0));
+    }
+
+    function test_Lock_rawBackstop_rawEqualsReserved_admits() public {
+        _enable();
+        batch.setPotSteps(1);
+        batch.setRawPotSteps(3);
+        _lock(alice, 1, 3);
+        (address holder, uint256 reserved) = _lockState();
+        assertEq(holder, alice);
+        assertEq(reserved, 3);
+    }
+
+    function test_Lock_rawBackstop_appliesToExtension() public {
+        _enable();
+        _lock(alice, 1, 1);
+        batch.setRawPotSteps(4); // metered still 0: the lock is live
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__WouldBeLapsed.selector, 4, 3));
+        gate.lock(1, 2);
+        _lock(alice, 1, 3); // reserved 4 == raw: admitted
+        (, uint256 reserved) = _lockState();
+        assertEq(reserved, 4);
+    }
+
+    function test_Authorize_ignoresRawPot_lapseStaysMetered() public {
+        _enable();
+        _lock(alice, 1, 2);
+        batch.setRawPotSteps(40); // raw far past reserved: irrelevant to lapse
+        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__Locked.selector, alice, 2));
+        _authorize(bob, 2); // metered 2 <= reserved: still live
+        (,, bool live) = gate.lockInfo();
+        assertTrue(live);
+    }
 }
