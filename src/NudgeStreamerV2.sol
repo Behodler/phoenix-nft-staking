@@ -17,17 +17,47 @@ interface IMultiTokenNudgeWhitelist {
 }
 
 /// @title  NudgeStreamerV2
-/// @notice Hand-maintained copy of `NudgeStreamer` (deployed, frozen source) that
-///         adds ONE thing: a cumulative per-`(batchMinter, token)` counter,
-///         `totalStreamed`, incremented in `_settle` — the single choke point for
-///         every outbound stream transfer. It exists for audit run 29 H-01
-///         (`pns29h1`): `BatchNFTMinterNudgeDiscountLockable` decides step-lock
-///         lapse from METERED inflow only, and a balance bracket around its own
-///         `pullPendingStream` would miss settles triggered by a third-party
-///         `collectNudge` or an owner `registerStream`. Checkpointing this
-///         counter meters exactly, whoever triggers the settle. Every other
-///         behaviour (buffer cap, `min(received, amount)` crediting, snapshot
-///         placement, rate-recompute sites, errors and events) is unchanged; the
+/// @notice Hand-maintained copy of `NudgeStreamer` (deployed, frozen source) with
+///         these additions:
+///
+///         1. `totalStreamed`, a cumulative per-`(batchMinter, token)` counter
+///            incremented in `_settle` — the single choke point for every
+///            stream transfer to a minter. It exists for audit run 29 H-01
+///            (`pns29h1`): `BatchNFTMinterNudgeDiscountLockable` decides step-lock
+///            lapse from METERED inflow only, and a balance bracket around its own
+///            `pullPendingStream` would miss settles triggered by a third-party
+///            `collectNudge` or an owner `registerStream`. Checkpointing this
+///            counter meters exactly, whoever triggers the settle.
+///
+///         2. A per-token RESTART MINIMUM, `minRestart[token]` (audit run 30 M-01
+///            `pns30m1` guard (b); closes L-01 `pns30l1`). `collectNudge` always
+///            credits a deposit to the buffer, but recomputes `rewardPerSecond`
+///            (restarting the window) only when the deposit is at least
+///            `minRestart[token]`, or through one of two escapes: the stream is
+///            idle (`rewardPerSecond == 0`), or the buffer was empty before the
+///            deposit (a drained stream keeps its stale rate). A sub-minimum
+///            deposit into a live stream is released at the CURRENT rate, so the
+///            stream simply runs longer. Without this, anyone could call
+///            `collectNudge(minter, token, 1)` repeatedly and turn linear release
+///            into exponential decay. Default `0` restarts on every deposit, the
+///            original behaviour.
+///
+///         3. `hasStream[token]`, set in `registerStream` and never cleared, and
+///            two owner rescues (`pns30m1` guard (d)). `rescueFromStream` refunds
+///            part of one named stream's undistributed buffer, e.g. a mistaken
+///            transfer the Lockable minter swept into the stream; it settles
+///            first and never recomputes the rate, so the stream just ends
+///            sooner. `rescueERC20` recovers tokens that have NEVER been streamed
+///            here and reverts for any `hasStream` token, so a streamed token
+///            leaves only through a stream or through `rescueFromStream` against a
+///            named buffer, and a rescue can never take a sibling stream's
+///            backing. Neither rescue will ever pay `owner()`. A
+///            `rescueFromStream` while a step-lock is live shrinks the buffer that
+///            lock's lapse depends on, so it EXTENDS the lock; prefer `clearLock()`
+///            first.
+///
+///         Everything else (buffer cap, `min(received, amount)` crediting,
+///         snapshot placement, the original errors and events) is unchanged; the
 ///         `NudgeStreamer__` error prefix is kept on purpose so donors decode
 ///         reverts identically against either version.
 ///
@@ -43,7 +73,8 @@ interface IMultiTokenNudgeWhitelist {
 ///         a stream here is a flat per-`(batchMinter, token)` buffer, not a
 ///         pool of shares. The load-bearing invariant carried over from V2 is
 ///         **recompute-`rewardPerSecond`-on-deposit-only**: the rate is
-///         recomputed solely in `collectNudge` (a deposit) and `registerStream`,
+///         recomputed solely in `collectNudge` (a deposit; in V2 only at or above
+///         `minRestart` or via its two escapes) and `registerStream`,
 ///         and NEVER on a flush/settle (`pullPendingStream`) or a view read.
 ///         V1's bug was resetting the streaming window on every touch; doing so
 ///         here would stretch depletion indefinitely.
@@ -52,7 +83,8 @@ interface IMultiTokenNudgeWhitelist {
 ///         - `collectNudge(recipientBatchMinter, token, amount)` — a DONOR
 ///           (`msg.sender`) replaces its old `transfer(batchMinter, amount)`:
 ///           the streamer settles any accrued stream to the recipient, pulls
-///           `amount` into the buffer, and recomputes the rate.
+///           `amount` into the buffer, and recomputes the rate (subject to
+///           `minRestart`).
 ///         - `pullPendingStream(token)` — a BATCHMINTER (`msg.sender`, which is
 ///           also the implicit recipient) flushes its own accrued stream just
 ///           before it snapshots its balances. No rate recompute.
@@ -96,11 +128,22 @@ contract NudgeStreamerV2 is INudgeStreamerV2, Ownable, ReentrancyGuard {
     }
 
     /// @notice `batchMinter => token => Stream`.
-    mapping(address => mapping(address => Stream)) public streams;
+    mapping(address => mapping(address => Stream)) public override streams;
 
     /// @notice `batchMinter => token => cumulative amount settled to batchMinter`.
     ///         Never decreases. Incremented in `_settle` before the transfer.
     mapping(address => mapping(address => uint256)) public override totalStreamed;
+
+    /// @notice `token => minimum deposit (native units) that restarts the window`.
+    ///         Smaller deposits are credited in full but leave `rewardPerSecond`
+    ///         unchanged, unless the stream is idle or its buffer was empty.
+    ///         Default `0` == restart on every deposit (legacy behaviour). Set
+    ///         per deployment by the owner, e.g. `1e6` (1 USDC) for USDC.
+    mapping(address => uint256) public override minRestart;
+
+    /// @notice `token => true` once any stream has been registered for it. Never
+    ///         cleared. Bars `rescueERC20` for that token.
+    mapping(address => bool) public override hasStream;
 
     error NudgeStreamer__NotRegistered();
     error NudgeStreamer__ZeroDuration();
@@ -112,13 +155,18 @@ contract NudgeStreamerV2 is INudgeStreamerV2, Ownable, ReentrancyGuard {
     ///         mistakes, different remedies.
     error NudgeStreamer__ZeroReceived();
     error NudgeStreamer__NotWhitelisted(address batchMinter, address token);
+    /// @notice A rescue named `address(0)` as recipient.
+    error NudgeStreamer__ZeroRecipient();
+    /// @notice A rescue named `owner()` as recipient. The owner never receives funds.
+    error NudgeStreamer__RecipientIsOwner();
+    /// @notice `rescueFromStream` asked for more than the stream's (settled) buffer.
+    error NudgeStreamer__ExceedsBuffer(uint256 amount, uint256 buffer);
+    /// @notice `rescueERC20` on a token that has (or had) a registered stream.
+    error NudgeStreamer__StreamedToken(address token);
 
     /// @notice Emitted when a stream is (re-)registered for a `(batchMinter, token)`.
     event StreamRegistered(
-        address indexed batchMinter,
-        address indexed token,
-        uint256 duration,
-        uint256 rewardPerSecond
+        address indexed batchMinter, address indexed token, uint256 duration, uint256 rewardPerSecond
     );
 
     /// @notice Emitted whenever accrued stream is settled and transferred to the batchMinter.
@@ -132,6 +180,15 @@ contract NudgeStreamerV2 is INudgeStreamerV2, Ownable, ReentrancyGuard {
         uint256 amount,
         uint256 rewardPerSecond
     );
+
+    /// @notice Emitted when the owner sets a token's restart minimum.
+    event MinRestartSet(address indexed token, uint256 minRestart);
+
+    /// @notice Emitted when the owner refunds part of a stream's buffer.
+    event StreamRescued(address indexed batchMinter, address indexed token, address indexed to, uint256 amount);
+
+    /// @notice Emitted when the owner recovers a never-streamed token.
+    event ERC20Rescued(address indexed token, address indexed to, uint256 amount);
 
     constructor(address initialOwner) Ownable(initialOwner) {}
 
@@ -149,6 +206,9 @@ contract NudgeStreamerV2 is INudgeStreamerV2, Ownable, ReentrancyGuard {
         }
 
         Stream storage s = streams[batchMinter][token];
+        // Set before any buffer can exist for `token`: no deposit is possible
+        // until a stream is registered (`collectNudge` reverts NotRegistered).
+        hasStream[token] = true;
 
         // Settle any accrued stream (re-registration) at the OLD rate first.
         _settle(s, batchMinter, token);
@@ -169,16 +229,15 @@ contract NudgeStreamerV2 is INudgeStreamerV2, Ownable, ReentrancyGuard {
     ///         `buffer`/`lastUpdate` before its transfer, and the deposit pulls
     ///         funds before recomputing the rate. Mirrors phlimbo's
     ///         `collectReward` (which calls `_updatePool` before adding funds).
-    function collectNudge(address recipientBatchMinter, address token, uint256 amount)
-        external
-        override
-        nonReentrant
-    {
+    function collectNudge(address recipientBatchMinter, address token, uint256 amount) external override nonReentrant {
         Stream storage s = streams[recipientBatchMinter][token];
         if (s.duration == 0) revert NudgeStreamer__NotRegistered();
 
         // Settle at the OLD rate before the new funds land.
         _settle(s, recipientBatchMinter, token);
+        // Measured AFTER the settle: a stream that drained inside `_settle` has
+        // an empty buffer here even though its stale rate is non-zero.
+        uint256 bufferBeforeDeposit = s.buffer;
 
         if (amount == 0) revert NudgeStreamer__ZeroAmount();
 
@@ -218,12 +277,20 @@ contract NudgeStreamerV2 is INudgeStreamerV2, Ownable, ReentrancyGuard {
         // zero, this is a token that delivered nothing from a non-zero request.
         if (received == 0) revert NudgeStreamer__ZeroReceived();
 
+        // Always credited, whatever its size: a sub-minimum deposit is never
+        // reverted and never lost.
         s.buffer += received;
 
-        // Canonical recompute site #1: reset the window over the full duration.
+        // Canonical recompute site #1: reset the window over the full duration,
+        // but only for a deposit of at least `minRestart[token]`, or when the
+        // stream is idle (rate 0) or was empty (stale rate over a zero buffer).
+        // Otherwise the deposit releases at the CURRENT rate and the stream runs
+        // longer by `received / rate` (pns30m1 guard (b), pns30l1).
         // Reads `s.buffer` — do NOT add a parallel derivation from `received`;
         // correcting the credit is what corrects the rate.
-        s.rewardPerSecond = (s.buffer * PRECISION) / s.duration;
+        if (received >= minRestart[token] || s.rewardPerSecond == 0 || bufferBeforeDeposit == 0) {
+            s.rewardPerSecond = (s.buffer * PRECISION) / s.duration;
+        }
 
         // `amount` carries the CREDITED receipt, which is the value
         // `rewardPerSecond` is derived from. No fifth field: adding one is an
@@ -242,6 +309,56 @@ contract NudgeStreamerV2 is INudgeStreamerV2, Ownable, ReentrancyGuard {
         if (s.duration == 0) return; // not registered -> no-op
 
         _settle(s, msg.sender, token);
+    }
+
+    /// @notice Set the restart minimum for `token` (native units). `onlyOwner`.
+    ///         `0` restores restart-on-every-deposit. Changing it never affects
+    ///         what a deposit credits, only whether it restarts the window.
+    function setMinRestart(address token, uint256 amount) external override onlyOwner {
+        minRestart[token] = amount;
+        emit MinRestartSet(token, amount);
+    }
+
+    /// @notice Refund `amount` of the undistributed buffer of `(batchMinter, token)`
+    ///         to `to` — e.g. a mistaken transfer that the minter swept into the
+    ///         stream. `onlyOwner`, `nonReentrant`. Never to `owner()`.
+    /// @dev    Settles first: what has already accrued belongs to the minter's pot
+    ///         and is paid to it (advancing `totalStreamed`). Then debits the
+    ///         buffer, which keeps `Σ buffer_i <= balanceOf(this)`, and can never
+    ///         reach a sibling stream's backing. Does NOT recompute the rate —
+    ///         that would restart the window (pns30l1); the stream just ends
+    ///         sooner. Touches no minter state. A rescue while a step-lock is live
+    ///         shrinks the buffer the lock's lapse depends on and so extends the
+    ///         lock; prefer `clearLock()` first.
+    function rescueFromStream(address batchMinter, address token, address to, uint256 amount)
+        external
+        override
+        onlyOwner
+        nonReentrant
+    {
+        if (to == address(0)) revert NudgeStreamer__ZeroRecipient();
+        if (to == owner()) revert NudgeStreamer__RecipientIsOwner();
+        Stream storage s = streams[batchMinter][token];
+        _settle(s, batchMinter, token);
+        uint256 buffer = s.buffer;
+        if (amount > buffer) revert NudgeStreamer__ExceedsBuffer(amount, buffer);
+        s.buffer = buffer - amount;
+        IERC20(token).safeTransfer(to, amount);
+        emit StreamRescued(batchMinter, token, to, amount);
+    }
+
+    /// @notice Recover `amount` of a token that has NEVER had a stream registered
+    ///         here. `onlyOwner`. Never to `owner()`.
+    /// @dev    Reverts for any `hasStream` token, so a streamed token (USDC etc.)
+    ///         leaves only through a stream or `rescueFromStream`. Accepted cost:
+    ///         a streamed token sent straight to this address, not via
+    ///         `collectNudge`, is unrecoverable.
+    function rescueERC20(IERC20 token, address to, uint256 amount) external override onlyOwner {
+        if (to == address(0)) revert NudgeStreamer__ZeroRecipient();
+        if (to == owner()) revert NudgeStreamer__RecipientIsOwner();
+        if (hasStream[address(token)]) revert NudgeStreamer__StreamedToken(address(token));
+        token.safeTransfer(to, amount);
+        emit ERC20Rescued(address(token), to, amount);
     }
 
     /// @notice Accrued-but-unsettled amount for `(batchMinter, token)`, capped by

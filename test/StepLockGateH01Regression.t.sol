@@ -214,9 +214,14 @@ contract StepLockGateH01RegressionTest is StepLockGateIntegrationFixture {
     }
 
     // ---------------------------------------------------------------------
-    // A donation still FUNDS batches: it goes to the holder (up to R) and then the public
+    // Story 041 (`pns30m1`) INVERSION: a donation is swept into the stream; it funds the PUBLIC
+    // over the stream window, not the holder's claim
     // ---------------------------------------------------------------------
 
+    /// @dev Was (story 038): "a donation still funds batches: it goes to the holder (up to R) and
+    ///      then the public". Under the sweep the holder's batch sweeps the donation into the
+    ///      stream at entry and pays out of the metered pot only (k steps); the donation then
+    ///      meters out to the public over the window.
     function test_H01_donationFundsBatches_holderThenPublic() public {
         vm.warp(block.timestamp + 2 days + 1 hours);
         assertEq(batch.potSteps(), K_EARLY);
@@ -227,26 +232,31 @@ contract StepLockGateH01RegressionTest is StepLockGateIntegrationFixture {
         usdc.transfer(address(batch), donation);
 
         // Raw pot is now > R steps, metered pot still k: the lock stays live.
-        (,,,,, uint256 potUSD,,) = batch.previewBatchFor(holder);
-        assertGt(potUSD / P0_REAL, R, "raw pot exceeds the reservation");
+        assertGt(batch.rawPotSteps(), R, "raw pot exceeds the reservation");
         assertEq(batch.potSteps(), K_EARLY, "metered pot unchanged by the donation");
+        (,,,,, uint256 potUSD,,) = batch.previewBatchFor(holder);
+        assertEq(potUSD / P0_REAL, K_EARLY, "the holder's quote models the sweep: metered pot only");
         _assertLockIntact();
 
         // The attacker's (now non-atomic) public batch is still refused.
         _snipeReverts(0);
 
-        // The holder's claim pays from the RAW pot, capped at R: donated USDC included.
+        // The holder's claim sweeps the donation into the stream and pays from the metered pot.
+        (, uint256 buffer0,,) = streamer.streams(address(batch), address(usdc));
+        uint256 pending0 = streamer.pendingStream(address(batch), address(usdc)); // settled first
         vm.expectEmit(address(gate));
         emit LockClaimed(holder, R, K_EARLY);
         (, uint256 free,) = _batchAs(holder);
-        assertEq(free, R, "holder's batch includes donated USDC, up to R steps");
+        assertEq(free, K_EARLY, "holder's batch: the metered k steps, no donated USDC");
+        (, uint256 buffer1,,) = streamer.streams(address(batch), address(usdc));
+        assertEq(buffer1, buffer0 - pending0 + donation, "the donation is in the stream buffer");
+        assertLt(batch.availablePotUSDC(), P0_REAL_USDC, "no unmetered step left in the pot");
 
-        // The leftover raw pot goes to the next public batch.
-        uint256 leftover = batch.availablePotUSDC();
-        assertGt(leftover, 0, "leftover stays pot");
+        // The donation (and the rest of the stream) meters out to the next public batch.
+        vm.warp(block.timestamp + 1 days);
         Preview memory po = _previewFor(other);
         assertFalse(po.lockedOut, "no live lock after the claim");
-        assertGe(po.free, 1, "leftover funds a public batch");
+        assertGe(po.free, 1, "the streamed donation funds a public batch");
         (, uint256 freeOther,) = _batchAs(other);
         assertEq(freeOther, po.free);
         assertFalse(gate.publicBatchRequired(), "public batch cleared the gap rule");

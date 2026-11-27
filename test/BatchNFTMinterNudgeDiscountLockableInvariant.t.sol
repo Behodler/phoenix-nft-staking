@@ -10,6 +10,13 @@ pragma solidity ^0.8.20;
 // invariant `invariant_StreamedPotNeverExceedsPot` (`streamedPotUSDC <= availablePotUSDC()`),
 // a third-party 1-wei `collectNudge` settle action, and a sticky check that `buyAndBurn` never
 // moves `streamedPotUSDC`. The metered pot is maintained whether or not a gate is set.
+//
+// Story 041 additions (audit run 30 M-01 `pns30m1`): the entry sweep moves direct top-ups of a step
+// or more into the stream, so `overflowBatch` now funds its overflow THROUGH the streamer (a direct
+// mint would be swept and never reach the batch it is meant to boost); a permissionless
+// `sweepUnmetered` action (the call `StepLockGate.lock` makes); and the invariant
+// `invariant_RawMinusMeteredBelowOneStep`: after every batch, raw - metered is worth less than one
+// step (as the sweep floor measures it), and after every sweep `rawPotSteps() <= potSteps() + 1`.
 
 import {Test} from "forge-std/Test.sol";
 import {StdInvariant} from "forge-std/StdInvariant.sol";
@@ -76,6 +83,11 @@ contract NudgeDiscountLockableHandler is Test {
     bool public capAndPaidHeld = true;
     /// @dev story 038: `buyAndBurn` spends the reserve only, so it never moves the metered pot.
     bool public buyLeftStreamedPot = true;
+    /// @dev story 041: after every batch `_netUSD(raw - metered) < P0` (P0 read before the batch,
+    ///      the price the in-batch sweep floor used), and after every `sweepUnmetered` the gate's
+    ///      raw and metered step figures differ by at most the one floor-rounding step.
+    bool public rawWithinOneStepOfMetered = true;
+    uint256 public sweeps;
 
     constructor(
         BatchNFTMinterNudgeDiscountLockable batch_,
@@ -225,14 +237,26 @@ contract NudgeDiscountLockableHandler is Test {
     ///      live boost, then the owner rescues the unreserved leftover (the documented remedy).
     ///      Guarantees capped and boosted batches are reachable in every run without letting the
     ///      pot grow without bound (which would starve the `NoDiscountAvailable` path).
+    ///      Story 041: the overflow is STREAMED in and released in full (two windows), because a
+    ///      direct mint would be swept into the stream at batch entry and never boost this batch.
     function overflowBatch(uint256 extra, uint256 quoteSeed) external {
         calls++;
         (, uint256 p0,,) = INFTMinterV2(address(batch.tokenMinter())).configs(batch.dispatcherIndex());
         uint256 n = batch.maxFreePerBatch() + batch.overflowNFTsPerBoostPoint() * bound(extra, 1, 4);
         // +6% covers the fuzzed PSM tin (<= 5%).
-        usdc.mint(address(batch), (n * p0 * 106) / 100 / 1e12 + 1);
-        // staleSeed 2: neither stale nor over-quoted; 1: over-quoted (live + 1).
-        _doBatch(quoteSeed % 3 == 0 ? 1 : 2, quoteSeed);
+        uint256 amount = (n * p0 * 106) / 100 / 1e12 + 1;
+        usdc.mint(donor, amount);
+        vm.prank(donor);
+        streamer.collectNudge(address(batch), address(usdc), amount);
+        vm.warp(block.timestamp + 20 days);
+        // staleSeed 2: neither stale nor over-quoted; 1: over-quoted (live + 1); 0 (story 041):
+        // stale `expectedTotal`. Direct top-ups are now swept into the stream at batch entry, so
+        // `batchMintFuzzed` rarely meets a pot big enough to reach `TotalMismatch`; this branch
+        // keeps that path covered deterministically.
+        // Derived from `quoteSeed / 4`, independent of `_doBatch`'s `maxPayment` mode (`% 4`):
+        // 1/6 over-quoted, 1/6 stale, 2/3 clean (the pre-041 clean share).
+        uint256 mode = (quoteSeed / 4) % 6;
+        _doBatch(mode == 0 ? 1 : (mode == 1 ? 0 : 2), quoteSeed);
         uint256 leftover = batch.availablePotUSDC();
         if (leftover != 0) {
             vm.prank(owner);
@@ -240,8 +264,18 @@ contract NudgeDiscountLockableHandler is Test {
         }
     }
 
+    /// @dev story 041: the permissionless sweep `StepLockGate.lock` performs before its pot reads.
+    ///      Afterwards the gate's raw and metered step figures may differ only by floor rounding.
+    function sweepUnmetered() external {
+        calls++;
+        batch.sweepUnmetered();
+        sweeps++;
+        if (batch.rawPotSteps() > batch.potSteps() + 1) rawWithinOneStepOfMetered = false;
+    }
+
     function _doBatch(uint256 staleSeed, uint256 quoteSeed) internal {
         (, uint256 total,, uint256 paidCost,,,) = batch.previewBatch();
+        (, _p0Before,,) = INFTMinterV2(address(batch.tokenMinter())).configs(batch.dispatcherIndex());
         uint8 liveBoost;
         (, liveBoost,, _previewReserve) = batch.previewBoost();
         _potBefore = batch.availablePotUSDC() + streamer.pendingStream(address(batch), address(usdc));
@@ -273,6 +307,7 @@ contract NudgeDiscountLockableHandler is Test {
             successfulBatches++;
             if (quotedBoost != 0) boostedBatches++;
             _checkCap(free, paid);
+            _checkRawWithinOneStep();
             owedAdded += batch.pendingStakerPhUSD() - owedBefore;
             uint256 spent = callerUsdsBefore - usds.balanceOf(caller);
             uint256 refund = maxPayment - spent;
@@ -292,9 +327,21 @@ contract NudgeDiscountLockableHandler is Test {
     }
 
     // Pre-batch snapshots, in storage for the legacy code generator's stack limit.
+    uint256 internal _p0Before;
     uint256 internal _previewReserve;
     uint256 internal _potBefore;
     uint256 internal _reserveBefore;
+
+    /// @dev story 041: the batch credited every settle and swept at entry, so `streamedPotUSDC` is
+    ///      exact here and the un-flushed stream is zero (flushed this block).
+    function _checkRawWithinOneStep() internal {
+        uint256 raw = batch.availablePotUSDC();
+        uint256 metered = batch.streamedPotUSDC();
+        if (metered > raw) return; // covered by invariant_StreamedPotNeverExceedsPot
+        uint256 gross = (raw - metered) * psm.to18ConversionFactor();
+        uint256 net = gross - (gross * psm.tin()) / 1e18;
+        if (net >= _p0Before) rawWithinOneStepOfMetered = false;
+    }
 
     function _checkCap(uint256 free, uint256 paid) internal {
         uint256 reserved = batch.pendingBuyUSDC() - _reserveBefore;
@@ -356,7 +403,7 @@ contract BatchNFTMinterNudgeDiscountLockableInvariantTest is StdInvariant, Nudge
 
         handler = new NudgeDiscountLockableHandler(batch, streamer, usdc, usds, phUSD, psm, sUSDS, router, owner, buyer);
 
-        bytes4[] memory selectors = new bytes4[](14);
+        bytes4[] memory selectors = new bytes4[](15);
         selectors[0] = NudgeDiscountLockableHandler.topUpDirect.selector;
         selectors[1] = NudgeDiscountLockableHandler.topUpStreamed.selector;
         selectors[2] = NudgeDiscountLockableHandler.setDiscountPercent.selector;
@@ -371,6 +418,7 @@ contract BatchNFTMinterNudgeDiscountLockableInvariantTest is StdInvariant, Nudge
         selectors[11] = NudgeDiscountLockableHandler.rescueUnreserved.selector;
         selectors[12] = NudgeDiscountLockableHandler.overflowBatch.selector;
         selectors[13] = NudgeDiscountLockableHandler.thirdPartySettle.selector;
+        selectors[14] = NudgeDiscountLockableHandler.sweepUnmetered.selector;
         targetSelector(FuzzSelector({addr: address(handler), selectors: selectors}));
         targetContract(address(handler));
     }
@@ -417,6 +465,13 @@ contract BatchNFTMinterNudgeDiscountLockableInvariantTest is StdInvariant, Nudge
         assertTrue(handler.buyLeftStreamedPot(), "buyAndBurn moved streamedPotUSDC");
     }
 
+    /// @dev Story 041 (audit run 30 M-01 `pns30m1`): with a stream registered, after a batch or a
+    ///      lock's sweep the raw pot exceeds the metered pot by less than one step, so no lock can
+    ///      be admitted over unmetered steps.
+    function invariant_RawMinusMeteredBelowOneStep() public view {
+        assertTrue(handler.rawWithinOneStepOfMetered(), "raw - metered >= one step after a batch or sweep");
+    }
+
     function afterInvariant() public view {
         assertGt(handler.calls(), 0, "TRIPWIRE: handler never called");
         assertGt(handler.successfulBatches(), 0, "TRIPWIRE: no batch ever succeeded");
@@ -427,5 +482,6 @@ contract BatchNFTMinterNudgeDiscountLockableInvariantTest is StdInvariant, Nudge
         assertGt(handler.cappedBatches(), 0, "TRIPWIRE: no capped batch");
         assertGt(handler.buysWithBurn(), 0, "TRIPWIRE: no buy ever burned");
         assertGt(handler.rallyCarryForwards(), 0, "TRIPWIRE: no rally carry-forward");
+        assertGt(handler.sweeps(), 0, "TRIPWIRE: sweepUnmetered never called");
     }
 }

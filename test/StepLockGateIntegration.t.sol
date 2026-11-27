@@ -477,20 +477,47 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
     // 10. Story 038 (audit run 29 H-01): lapse is decided on the METERED pot
     // =====================================================================
 
-    /// @dev Direct transfers fund batches but never advance a lapse: with a raw pot far past the
-    ///      reservation, the lock is still live and the public is still refused.
+    /// @dev Direct transfers never advance a lapse in the transaction they land: with a raw pot
+    ///      far past the reservation, the lock is still live and the public is still refused.
+    ///      Story 041 (`pns30m1`, amended from story 038): the direct transfer is no longer frozen
+    ///      under the lock. The next sweep (here permissionless; any batch or lock also sweeps)
+    ///      pushes it into the stream, where it is metered out to the public: 20 steps over the
+    ///      10-day window = 2 steps a day, so the 3-step lock lapses on schedule (~2 days).
     function test_DirectFunding_neverLapses_publicStillRefused() public {
         _lock(holder, 1, 3);
         _fundPot(20 * P0_USDC); // raw pot 20 steps, metered 0
         assertEq(batch.potSteps(), 0, "direct mint is not metered");
+        assertEq(batch.rawPotSteps(), 20, "the raw backstop figure sees it");
         (address h,, bool live) = _lockState();
         assertEq(h, holder);
         assertTrue(live, "raw pot >> reserved, lock still live");
         assertTrue(_previewFor(other).lockedOut);
-        (, uint256 total,, uint256 paidCost,,,) = batch.previewBatch();
+        // `previewBatch` models the entry sweep (nothing metered: total 0), so quote 1 to reach the
+        // gate. The refusal reverts the whole batch, its entry sweep included.
         vm.prank(other);
         vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__Locked.selector, holder, 3));
-        batch.batchMint(total, 0, recipient, paidCost, _bonusTokens(), _zeros());
+        batch.batchMint(1, 0, recipient, type(uint256).max, _bonusTokens(), _zeros());
+        assertEq(batch.availablePotUSDC(), 20 * P0_USDC, "the reverted batch swept nothing");
+
+        // Anyone sweeps: the 20 steps go to the stream buffer, not to the holder.
+        vm.prank(other);
+        batch.sweepUnmetered();
+        assertEq(batch.availablePotUSDC(), 0, "swept");
+        (, uint256 buffer,,) = streamer.streams(address(batch), address(usdc));
+        assertEq(buffer, 20 * P0_USDC, "public subsidy over the window");
+
+        vm.warp(block.timestamp + 1 days + 1 hours);
+        assertEq(batch.potSteps(), 2, "2 steps a day");
+        (,, live) = _lockState();
+        assertTrue(live, "at <= reserved: still live");
+        vm.warp(block.timestamp + 1 days);
+        assertEq(batch.potSteps(), 4, "reserved + 1: lapsed on schedule");
+        (,, live) = _lockState();
+        assertFalse(live);
+        vm.expectEmit(address(gate));
+        emit LockLapsed(holder, 3, 4);
+        (, uint256 free,) = _batchAs(other);
+        assertEq(free, 4, "the public mints the metered pot");
     }
 
     /// @dev A natural, streamer-only lapse behaves exactly as story 037 specifies.
@@ -520,8 +547,11 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
     /// @dev Griefing: repeated 1-wei `collectNudge`s by a third party settle the stream TO the
     ///      minter outside any `batchMint`. Every such settle is metered, so metered `potSteps`
     ///      tracks the whole streamed pot and still reaches `reserved + 1`; a public batch then
-    ///      lapses the lock. (Each deposit recomputes the streamer's rate over a fresh window, a
-    ///      pre-existing `NudgeStreamer` property that slows, but never stops, the release.)
+    ///      lapses the lock. This fixture leaves `minRestart[USDC] == 0` (restart on every deposit),
+    ///      so each 1-wei deposit recomputes the rate over a fresh window, which slows, but never
+    ///      stops, the release. Story 040 added the per-token restart minimum that removes the slow
+    ///      down; with it set (the deployment sets 1 USDC), see
+    ///      `test_Griefing_oneWeiCollectNudge_belowMinRestart_noStretch`.
     function test_Griefing_oneWeiCollectNudge_cannotKeepLockAlive() public {
         _lock(holder, 1, 3);
         _donate(address(usdc), 100 * P0_USDC / 10);
@@ -552,24 +582,47 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
         assertEq(free, steps);
     }
 
-    /// @dev `lock()` reads the METERED view: a raw pot past `reserved` does not make the new lock
-    ///      "born lapsed" when the metered pot is not.
+    /// @dev Story 041 (`pns30m1`) INVERSION of story 038's
+    ///      "`lock()` reads the metered view: a raw pot past `reserved` does not make the new lock
+    ///      born lapsed". `lock()` now sweeps first: the 10 unmetered steps go into the stream
+    ///      buffer, where they are metered out to the public (1 step a day over the 10-day window),
+    ///      so the 3-step lock is admitted over a pot it can SEE and lapses on schedule.
     function test_Lock_succeedsWhenRawPotExceedsReserved_butMeteredDoesNot() public {
         _streamPot(2 * P0_USDC); // 2 metered steps
         _fundPot(10 * P0_USDC); // + 10 unmetered steps
         assertEq(batch.potSteps(), 2);
+        assertEq(batch.rawPotSteps(), 12, "raw backstop figure before any sweep");
 
-        // Below the METERED figure a lock is still born lapsed...
+        // Below the metered figure a lock is still born lapsed (the sweep in the reverted call is
+        // rolled back with it).
         vm.prank(holder);
         vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__WouldBeLapsed.selector, 2, 1));
         gate.lock(1, 1);
+        assertEq(batch.rawPotSteps(), 12, "reverted lock swept nothing");
 
-        // ...but the raw 12 steps do not make a 3-step lock born lapsed.
+        // A 3-step lock: the sweep moves the 10 unmetered steps into the stream, raw == metered == 2.
         _lock(holder, 1, 3);
         (address h, uint256 reserved, bool live) = _lockState();
         assertEq(h, holder);
         assertEq(reserved, 3);
         assertTrue(live, "lockInfo agrees: live");
+        assertEq(batch.rawPotSteps(), 2, "nothing unmetered left");
+        (, uint256 buffer,,) = streamer.streams(address(batch), address(usdc));
+        assertEq(buffer, 10 * P0_USDC, "the 10 funded steps are in the stream buffer");
+
+        // ...and the lock lapses on schedule: reserved + 1 = 4 metered steps after ~2 days.
+        vm.warp(block.timestamp + 1 days + 1 hours);
+        assertEq(batch.potSteps(), 3);
+        (,, live) = _lockState();
+        assertTrue(live);
+        vm.warp(block.timestamp + 1 days);
+        assertEq(batch.potSteps(), 4);
+        (,, live) = _lockState();
+        assertFalse(live, "lapsed on schedule");
+        vm.expectEmit(address(gate));
+        emit LockLapsed(holder, 3, 4);
+        (, uint256 free,) = _batchAs(other);
+        assertEq(free, 4);
     }
 
     /// @dev View `potSteps()` (and so `lock()`/`lockInfo`) and `previewBatchFor` agree with the
@@ -598,14 +651,46 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
         uint256 rawSteps =
             (usdc.balanceOf(address(batch)) + streamer.pendingStream(address(batch), address(usdc))) / P0_USDC;
         assertEq(rawSteps, viewSteps + 5, "the donation is pot but not metered");
+        assertEq(batch.rawPotSteps(), rawSteps, "rawPotSteps() is that raw figure");
         assertTrue(_previewFor(other).lockedOut, "previewBatchFor: other locked out");
         Preview memory ph = _previewFor(holder);
         assertFalse(ph.lockedOut);
-        assertEq(ph.free, 8, "holder's batch: raw pot capped at reserved");
+        // Story 041 (`pns30m1`): the holder's batch sweeps the donation into the stream at entry,
+        // so it pays out of the METERED pot only (was: the raw pot, capped at reserved = 8).
+        assertEq(ph.free, viewSteps, "holder's batch: the metered pot; the donation is swept");
 
         vm.expectEmit(address(gate));
         emit LockClaimed(holder, 8, viewSteps);
         (, uint256 free,) = _batchAs(holder);
         assertEq(free, ph.free, "preview == outcome");
+        (, uint256 buffer,,) = streamer.streams(address(batch), address(usdc));
+        assertGe(buffer, 5 * P0_USDC, "the donation is in the stream buffer, for the public");
+    }
+
+    /// @dev Story 040/041 (`pns30m1` guard (b)): with the deployment's 1 USDC restart minimum, 1-wei
+    ///      `collectNudge`s are credited but never restart the window, so they cannot stretch the
+    ///      release. 1 step a day, 3 reserved: the lock lapses after ~4 days however often the
+    ///      griefer pokes.
+    function test_Griefing_oneWeiCollectNudge_belowMinRestart_noStretch() public {
+        vm.prank(owner);
+        streamer.setMinRestart(address(usdc), 1e6);
+        _lock(holder, 1, 3);
+        _donate(address(usdc), 100 * P0_USDC / 10); // 1 step per day over 10 days
+        uint256 start = block.timestamp;
+        address griefer = makeAddr("griefer");
+        usdc.mint(griefer, 1_000);
+        vm.prank(griefer);
+        usdc.approve(address(streamer), type(uint256).max);
+
+        while (batch.potSteps() <= 3) {
+            vm.warp(block.timestamp + 1 hours);
+            vm.prank(griefer);
+            streamer.collectNudge(address(batch), address(usdc), 1);
+            require(block.timestamp - start <= 5 days, "release stretched");
+        }
+        assertLe(block.timestamp - start, 4 days + 1 hours, "lapse on the un-stretched schedule");
+        vm.expectEmit(address(gate));
+        emit LockLapsed(holder, 3, 4);
+        _batchAs(other);
     }
 }

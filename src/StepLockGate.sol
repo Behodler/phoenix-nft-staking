@@ -23,8 +23,18 @@ import {IStepLockMinter} from "./interfaces/IStepLockMinter.sol";
 ///
 ///         `potSteps` is the minter's METERED figure (story 038, audit run 29 H-01 `pns29h1`):
 ///         `min(streamedPotUSDC, pot)`, counting only USDC delivered by `NudgeStreamerV2`'s linear
-///         release. A direct transfer to the minter funds batches but never advances a lapse, so
-///         a lock can be live while the raw pot holds many more steps than `reserved`.
+///         release. A direct transfer to the minter never advances a lapse in the transaction it
+///         lands.
+///
+///         Story 041 (audit run 30 M-01 `pns30m1`): `lock()` first calls `minter.sweepUnmetered()`,
+///         which pushes any unmetered pot of one step or more into the stream, so it is metered
+///         back out to the public and makes the lock lapse on schedule rather than freezing under
+///         it. It then checks admission against the RAW pot as a backstop
+///         (`minter.rawPotSteps() > reserved` reverts `StepLock__WouldBeLapsed(raw, reserved)`), so
+///         no lock is born over steps the metered lapse test cannot see, even when the sweep is
+///         skipped (no streamer, unregistered stream, sub-step remainder). Lapse (`authorize`)
+///         stays on the metered figure, so a donation still cannot force a lapse and be recaptured
+///         in one transaction (H-01 stays closed).
 ///
 ///         The gate holds nothing: burning happens at deposit, with no escrow and no refund. A
 ///         holder who never claims loses the burned NFTs; their steps go to the public at lapse.
@@ -48,6 +58,16 @@ import {IStepLockMinter} from "./interfaces/IStepLockMinter.sol";
 ///         disabling the gate stops new locks but never bricks the minter or strips a live holder's
 ///         reservation. To stop batches, pause the minter; to drop lock enforcement, the owner can
 ///         `clearLock()` or unset the minter's `lockGate`.
+///
+///         ACTIVE-GATE BINDING (story 039, audit run 29 M-01 `pns29m1`): `lock()` and `enable()`
+///         revert `StepLock__NotActiveGate(active)` unless `minter.lockGate() == address(this)`.
+///         After the minter is unset (`setLockGate(address(0))`) or repointed to another gate, this
+///         gate refuses new locks on its own, so it can never burn NFTs for a reservation the
+///         minter does not enforce. Good practice is still to `disable()` / `pause()` an old gate.
+///         Stale-lock caveat: a lock recorded BEFORE the unset/repoint stays recorded here. The new
+///         gate does not enforce it, and if the minter is later pointed BACK to this gate that old
+///         record is enforced again. Resolve any live lock (the holder's claim, or `clearLock()`)
+///         before unwiring a gate.
 ///
 ///         Pausing uses the PauserV2 hybrid pattern (OZ `Pausable` + `IPausable` with a settable
 ///         `pauser`), as the minter does.
@@ -105,6 +125,9 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, IPau
     error StepLock__NoAcceptedIndices();
     error StepLock__InvalidIndex(uint256 index);
     error StepLock__ZeroAddress();
+    /// @notice `lock()` / `enable()` on a gate the minter does not consult: `active` is the
+    ///         minter's current `lockGate()` (`address(0)` when unset). Story 039 (`pns29m1`).
+    error StepLock__NotActiveGate(address active);
 
     /// @notice A new lock: `holder` burned `steps` of `index` and reserved `reserved` steps.
     event Locked(address indexed holder, uint256 indexed index, uint256 steps, uint256 reserved, uint256 potSteps);
@@ -179,13 +202,30 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, IPau
     ///         `maxReservedSteps`, must stay below the minter's live `maxFreePerBatch`, and must be
     ///         live (`potSteps <= reserved`) so nobody burns into an already-lapsed lock. Effects
     ///         before the burn. ALWAYS burns from `msg.sender`.
+    ///
+    ///         Right after the `enabled` check (so `NotEnabled` takes precedence), and before any
+    ///         state change or burn, the gate requires `minter.lockGate() == address(this)` and
+    ///         otherwise reverts `StepLock__NotActiveGate(active)` (story 039, `pns29m1`): a gate the
+    ///         minter no longer consults must not burn NFTs for an unenforced reservation.
+    ///
+    ///         Story 041 (`pns30m1`): after the index/steps checks the gate calls
+    ///         `minter.sweepUnmetered()` (never reverts; unmetered pot of a step or more goes to the
+    ///         stream), then reads `potSteps()`. Admission then requires BOTH the raw-pot backstop
+    ///         (`rawPotSteps() <= reserved`, else `StepLock__WouldBeLapsed(raw, reserved)`) and the
+    ///         existing metered check. Reentrancy chain: gate guard -> minter guard -> streamer
+    ///         guard; nothing calls back into the gate.
     /// @param  index Accepted protocol NFT index to burn.
     /// @param  steps Steps to reserve (`steps * NFTS_PER_STEP` NFTs burned).
     function lock(uint256 index, uint256 steps) external whenNotPaused nonReentrant {
         if (!enabled) revert StepLock__NotEnabled();
+        address active = minter.lockGate();
+        if (active != address(this)) revert StepLock__NotActiveGate(active);
         if (!acceptedIndex[index]) revert StepLock__IndexNotAccepted(index);
         if (steps == 0) revert StepLock__ZeroSteps();
 
+        // Story 041 (`pns30m1`, mitigation 1): sweep unmetered pot into the stream BEFORE the pot
+        // read, so the raw and metered pots agree to within one step.
+        minter.sweepUnmetered();
         uint256 p = minter.potSteps();
         Lock memory l = _lock;
         bool extending;
@@ -204,6 +244,12 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, IPau
         if (reserved > maxReserved) revert StepLock__ExceedsMaxReserved(reserved, maxReserved);
         uint256 maxFree = minter.maxFreePerBatch();
         if (reserved >= maxFree) revert StepLock__ExceedsMaxFreePerBatch(reserved, maxFree);
+        {
+            // Story 041 (`pns30m1`, mitigation 2 backstop): the RAW pot decides whether a
+            // reservation may be born. `authorize` is unchanged: lapse stays metered.
+            uint256 raw = minter.rawPotSteps();
+            if (raw > reserved) revert StepLock__WouldBeLapsed(raw, reserved);
+        }
         if (p > reserved) revert StepLock__WouldBeLapsed(p, reserved);
 
         _lock = Lock({holder: msg.sender, reserved: reserved});
@@ -290,8 +336,13 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, IPau
     ///         accepted prices `p_i = nftMinter.configs(i).price` (USDC, 6 dp):
     ///         `(max - min) * 10_000 <= maxPriceSpreadBps * min` with `min > 0`, and the step price
     ///         `nftMinter.configs(minter.dispatcherIndex()).price` (USDS, 18 dp) is strictly greater
-    ///         than `max * PRICE_SCALE`.
-    /// @dev    Checked only here, never on `lock`. A later `disable()` / `enable()` re-checks.
+    ///         than `max * PRICE_SCALE`. Last, the minter must already consult this gate
+    ///         (`minter.lockGate() == address(this)`), else `StepLock__NotActiveGate(active)`:
+    ///         wire the minter (`setLockGate(gate)`) BEFORE enabling (story 039, `pns29m1`).
+    /// @dev    The price checks run only here, never on `lock`. A later `disable()` / `enable()`
+    ///         re-checks. The active-gate check runs here AND on every `lock`, because an already
+    ///         enabled gate can be unwired later; `disable()` stays unchecked so an unwired gate can
+    ///         always be switched off.
     function enable() external onlyOwner {
         uint256 n = _acceptedIndices.length;
         if (n == 0) revert StepLock__NoAcceptedIndices();
@@ -308,6 +359,8 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, IPau
         (, uint256 stepPrice,,) = nftMinter.configs(minter.dispatcherIndex());
         uint256 maxScaled = maxPrice * PRICE_SCALE;
         if (stepPrice <= maxScaled) revert StepLock__NoMargin(stepPrice, maxScaled);
+        address active = minter.lockGate();
+        if (active != address(this)) revert StepLock__NotActiveGate(active);
         enabled = true;
         emit Enabled(minPrice, maxPrice, stepPrice);
     }
