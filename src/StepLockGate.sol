@@ -27,14 +27,16 @@ import {IStepLockMinter} from "./interfaces/IStepLockMinter.sol";
 ///         lands.
 ///
 ///         Story 041 (audit run 30 M-01 `pns30m1`): `lock()` first calls `minter.sweepUnmetered()`,
-///         which pushes any unmetered pot of one step or more into the stream, so it is metered
-///         back out to the public and makes the lock lapse on schedule rather than freezing under
-///         it. It then checks admission against the RAW pot as a backstop
-///         (`minter.rawPotSteps() > reserved` reverts `StepLock__WouldBeLapsed(raw, reserved)`), so
-///         no lock is born over steps the metered lapse test cannot see, even when the sweep is
-///         skipped (no streamer, unregistered stream, sub-step remainder). Lapse (`authorize`)
-///         stays on the metered figure, so a donation still cannot force a lapse and be recaptured
-///         in one transaction (H-01 stays closed).
+///         which pushes any unmetered pot of at least 1 USDC (story 042's raw `SWEEP_FLOOR_USDC`)
+///         into the stream, so it is metered back out to the public and makes the lock lapse on
+///         schedule rather than freezing under it. It then checks admission against the minter's
+///         BATCH-SIZING pot as a backstop (`minter.batchPotSteps() > reserved` reverts
+///         `StepLock__WouldBeLapsed(steps, reserved)`), so no lock is born over steps a batch could
+///         pay out but the metered lapse test cannot see. Story 042 (audit run 32 M-01 `pns31f2`):
+///         with a streamer set batches size from the metered pot, so `batchPotSteps() ==
+///         potSteps()` and sub-floor dust never trips the backstop; with no streamer it is the raw
+///         pot. Lapse (`authorize`) stays on the metered figure, so a donation still cannot force a
+///         lapse and be recaptured in one transaction (H-01 stays closed).
 ///
 ///         The gate holds nothing: burning happens at deposit, with no escrow and no refund. A
 ///         holder who never claims loses the burned NFTs; their steps go to the public at lapse.
@@ -209,9 +211,10 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, IPau
     ///         minter no longer consults must not burn NFTs for an unenforced reservation.
     ///
     ///         Story 041 (`pns30m1`): after the index/steps checks the gate calls
-    ///         `minter.sweepUnmetered()` (never reverts; unmetered pot of a step or more goes to the
-    ///         stream), then reads `potSteps()`. Admission then requires BOTH the raw-pot backstop
-    ///         (`rawPotSteps() <= reserved`, else `StepLock__WouldBeLapsed(raw, reserved)`) and the
+    ///         `minter.sweepUnmetered()` (never reverts; unmetered pot of at least 1 USDC goes to the
+    ///         stream, story 042), then reads `potSteps()`. Admission then requires BOTH the backstop
+    ///         (`batchPotSteps() <= reserved`, else `StepLock__WouldBeLapsed(steps, reserved)`; story
+    ///         042: the batch-sizing figure, metered with a streamer set, raw without) and the
     ///         existing metered check. Reentrancy chain: gate guard -> minter guard -> streamer
     ///         guard; nothing calls back into the gate.
     /// @param  index Accepted protocol NFT index to burn.
@@ -224,7 +227,7 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, IPau
         if (steps == 0) revert StepLock__ZeroSteps();
 
         // Story 041 (`pns30m1`, mitigation 1): sweep unmetered pot into the stream BEFORE the pot
-        // read, so the raw and metered pots agree to within one step.
+        // read (story 042: unmetered USDC of 1 USDC or more; dust below it is never batchable).
         minter.sweepUnmetered();
         uint256 p = minter.potSteps();
         Lock memory l = _lock;
@@ -245,10 +248,11 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, IPau
         uint256 maxFree = minter.maxFreePerBatch();
         if (reserved >= maxFree) revert StepLock__ExceedsMaxFreePerBatch(reserved, maxFree);
         {
-            // Story 041 (`pns30m1`, mitigation 2 backstop): the RAW pot decides whether a
-            // reservation may be born. `authorize` is unchanged: lapse stays metered.
-            uint256 raw = minter.rawPotSteps();
-            if (raw > reserved) revert StepLock__WouldBeLapsed(raw, reserved);
+            // Story 041 (`pns30m1`, mitigation 2 backstop), story 042 (`pns31f2`): the pot a batch
+            // would size from decides whether a reservation may be born (metered with a streamer
+            // set, raw without). `authorize` is unchanged: lapse stays metered.
+            uint256 sizing = minter.batchPotSteps();
+            if (sizing > reserved) revert StepLock__WouldBeLapsed(sizing, reserved);
         }
         if (p > reserved) revert StepLock__WouldBeLapsed(p, reserved);
 

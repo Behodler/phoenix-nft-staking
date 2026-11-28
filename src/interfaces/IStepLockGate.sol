@@ -10,7 +10,8 @@ pragma solidity ^0.8.20;
 ///         minter's own PSM maths and NOT capped by `maxFreePerBatch`. Story 038 (audit run 29
 ///         H-01): the figure the minter passes is the METERED pot, `min(streamedPotUSDC, pot)`,
 ///         i.e. only USDC delivered through `NudgeStreamerV2`; direct transfers never advance a
-///         lapse. The batch itself still pays from the raw pot.
+///         lapse. Story 042: with a streamer set the batch is also sized from the metered pot (raw
+///         only with no streamer).
 interface IStepLockGate {
     /// @notice Called by the minter inside `batchMint`, after the stream flush and the pot read,
     ///         before any value moves, with the same `potSteps` the batch uses.

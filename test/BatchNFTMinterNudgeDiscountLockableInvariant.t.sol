@@ -16,7 +16,17 @@ pragma solidity ^0.8.20;
 // mint would be swept and never reach the batch it is meant to boost); a permissionless
 // `sweepUnmetered` action (the call `StepLockGate.lock` makes); and the invariant
 // `invariant_RawMinusMeteredBelowOneStep`: after every batch, raw - metered is worth less than one
-// step (as the sweep floor measures it), and after every sweep `rawPotSteps() <= potSteps() + 1`.
+// step (as the sweep floor measures it), and after every sweep `batchPotSteps() <= potSteps() + 1`.
+//
+// Story 042 changes (audit run 32 M-01 `pns31f2`): the sweep floor is a RAW 1 USDC and, with the
+// streamer set here, batches size from the METERED pot, so batches never spend unmetered dust. The
+// story-041 invariant is TIGHTENED and renamed `invariant_RawMinusMeteredBelowSweepFloor`: after
+// every batch AND every sweep, `raw - metered < SWEEP_FLOOR_USDC`, and after every sweep
+// `batchPotSteps() == potSteps()`. New: `invariant_FreeNeverExceedsMeteredSteps` (free <= the
+// pre-batch `potSteps()`), and a `donateAndBatch(d)` action (an atomic direct donation + batch)
+// whose free count may never exceed the PRE-donation `potSteps()`; a batch over a zero pre-donation
+// figure must revert, so the bonus basket is paid only then. `_checkCap` classifies capped batches
+// against the metered pot (exact debit: metered before = metered after + reserved).
 
 import {Test} from "forge-std/Test.sol";
 import {StdInvariant} from "forge-std/StdInvariant.sol";
@@ -88,6 +98,14 @@ contract NudgeDiscountLockableHandler is Test {
     ///      raw and metered step figures differ by at most the one floor-rounding step.
     bool public rawWithinOneStepOfMetered = true;
     uint256 public sweeps;
+    /// @dev story 042: every successful batch had `free <= potSteps()` read just before it.
+    bool public freeWithinMeteredSteps = true;
+    /// @dev story 042: an atomic donate + batch never got more free than the PRE-donation
+    ///      `potSteps()`, and never succeeded over a zero pre-donation figure.
+    bool public donationNeverCompletesStep = true;
+    uint256 public donateAndBatchCalls;
+    uint256 public donateAndBatchRefused;
+    uint256 internal _stepsBefore;
 
     constructor(
         BatchNFTMinterNudgeDiscountLockable batch_,
@@ -121,9 +139,11 @@ contract NudgeDiscountLockableHandler is Test {
 
     // ---------------------------------------------------------------- top-ups
 
+    /// @dev Story 042: a quarter of the draws are sub-floor dust (< 1 USDC), which the sweep leaves
+    ///      parked (and batches never spend).
     function topUpDirect(uint256 amount) external {
         calls++;
-        amount = bound(amount, 0, 60e6);
+        amount = amount % 4 != 0 ? bound(amount, 0, 60e6) : bound(amount, 1, 1e6 - 1);
         usdc.mint(address(batch), amount);
     }
 
@@ -266,11 +286,48 @@ contract NudgeDiscountLockableHandler is Test {
 
     /// @dev story 041: the permissionless sweep `StepLockGate.lock` performs before its pot reads.
     ///      Afterwards the gate's raw and metered step figures may differ only by floor rounding.
+    /// @dev Story 042: after it, raw - metered is below the 1 USDC floor and the batch-sizing
+    ///      figure equals the metered `potSteps()` (the backstop cannot fire spuriously).
     function sweepUnmetered() external {
         calls++;
         batch.sweepUnmetered();
         sweeps++;
-        if (batch.rawPotSteps() > batch.potSteps() + 1) rawWithinOneStepOfMetered = false;
+        if (batch.batchPotSteps() != batch.potSteps()) rawWithinOneStepOfMetered = false;
+        // A skipped sweep credits nothing, so read the metered pot as `_creditStreamed` would leave
+        // it: `streamedPotUSDC` + (`totalStreamed` - the private `_streamedCheckpoint`, slot 24).
+        uint256 checkpoint = uint256(vm.load(address(batch), bytes32(uint256(24))));
+        uint256 metered = batch.streamedPotUSDC() + streamer.totalStreamed(address(batch), address(usdc)) - checkpoint;
+        uint256 raw = batch.availablePotUSDC();
+        if (raw > metered && raw - metered >= batch.SWEEP_FLOOR_USDC()) rawWithinOneStepOfMetered = false;
+    }
+
+    /// @dev Story 042 (run-32 M-01 attack shape): a direct donation of `d` and a batch in ONE
+    ///      transaction, quoted at the post-donation preview (the attacker's best case). The batch
+    ///      sweeps `d` (>= 1 USDC) or parks it (< 1 USDC); either way it may pay at most the
+    ///      PRE-donation metered steps.
+    function donateAndBatch(uint256 d, uint256 quoteSeed) external {
+        calls++;
+        donateAndBatchCalls++;
+        d = bound(d, 1, 30e6);
+        uint256 pre = batch.potSteps();
+        usdc.mint(address(batch), d);
+        (, uint256 total,, uint256 paidCost,,,) = batch.previewBatch();
+        (, uint8 liveBoost,,) = batch.previewBoost();
+        uint256 maxPayment = paidCost + (quoteSeed % 2 == 0 ? 0 : DUST);
+        usds.mint(caller, maxPayment);
+        address[] memory bonusTokens = batch.getBonusTokens();
+        uint256[] memory mins = new uint256[](bonusTokens.length);
+        uint256 owedBefore = batch.pendingStakerPhUSD();
+        vm.prank(caller);
+        try batch.batchMint(total == 0 ? 1 : total, liveBoost, recipient, maxPayment, bonusTokens, mins) returns (
+            uint256, uint256 free, uint256
+        ) {
+            successfulBatches++;
+            owedAdded += batch.pendingStakerPhUSD() - owedBefore;
+            if (pre == 0 || free > pre) donationNeverCompletesStep = false;
+        } catch {
+            donateAndBatchRefused++;
+        }
     }
 
     function _doBatch(uint256 staleSeed, uint256 quoteSeed) internal {
@@ -280,6 +337,7 @@ contract NudgeDiscountLockableHandler is Test {
         (, liveBoost,, _previewReserve) = batch.previewBoost();
         _potBefore = batch.availablePotUSDC() + streamer.pendingStream(address(batch), address(usdc));
         _reserveBefore = batch.pendingBuyUSDC();
+        _stepsBefore = batch.potSteps();
 
         uint256 expectedTotal = total == 0 ? 1 : total;
         if (staleSeed % 5 == 0) expectedTotal += 1; // deliberately stale
@@ -308,6 +366,7 @@ contract NudgeDiscountLockableHandler is Test {
             if (quotedBoost != 0) boostedBatches++;
             _checkCap(free, paid);
             _checkRawWithinOneStep();
+            if (free > _stepsBefore) freeWithinMeteredSteps = false;
             owedAdded += batch.pendingStakerPhUSD() - owedBefore;
             uint256 spent = callerUsdsBefore - usds.balanceOf(caller);
             uint256 refund = maxPayment - spent;
@@ -332,21 +391,22 @@ contract NudgeDiscountLockableHandler is Test {
     uint256 internal _potBefore;
     uint256 internal _reserveBefore;
 
-    /// @dev story 041: the batch credited every settle and swept at entry, so `streamedPotUSDC` is
-    ///      exact here and the un-flushed stream is zero (flushed this block).
+    /// @dev story 041, tightened by story 042: the batch (or sweep) credited every settle and swept,
+    ///      so `streamedPotUSDC` is exact here, and since batches never spend unmetered USDC the
+    ///      raw pot exceeds the metered pot by less than the RAW 1 USDC sweep floor.
     function _checkRawWithinOneStep() internal {
         uint256 raw = batch.availablePotUSDC();
         uint256 metered = batch.streamedPotUSDC();
         if (metered > raw) return; // covered by invariant_StreamedPotNeverExceedsPot
-        uint256 gross = (raw - metered) * psm.to18ConversionFactor();
-        uint256 net = gross - (gross * psm.tin()) / 1e18;
-        if (net >= _p0Before) rawWithinOneStepOfMetered = false;
+        if (raw - metered >= batch.SWEEP_FLOOR_USDC()) rawWithinOneStepOfMetered = false;
     }
 
     function _checkCap(uint256 free, uint256 paid) internal {
         uint256 reserved = batch.pendingBuyUSDC() - _reserveBefore;
         uint256 cap = batch.maxFreePerBatch();
-        if (free == cap && reserved < _potBefore) cappedBatches++;
+        // Story 042: the batch sized from the METERED pot and debited it exactly, so the metered
+        // pot it saw is `streamedPotUSDC` after + `reserved`; a capped batch left some of it.
+        if (free == cap && batch.streamedPotUSDC() > 0) cappedBatches++;
         if (paid == 0 || free > cap || reserved > _potBefore || reserved != _previewReserve) {
             capAndPaidHeld = false;
         }
@@ -403,7 +463,7 @@ contract BatchNFTMinterNudgeDiscountLockableInvariantTest is StdInvariant, Nudge
 
         handler = new NudgeDiscountLockableHandler(batch, streamer, usdc, usds, phUSD, psm, sUSDS, router, owner, buyer);
 
-        bytes4[] memory selectors = new bytes4[](15);
+        bytes4[] memory selectors = new bytes4[](16);
         selectors[0] = NudgeDiscountLockableHandler.topUpDirect.selector;
         selectors[1] = NudgeDiscountLockableHandler.topUpStreamed.selector;
         selectors[2] = NudgeDiscountLockableHandler.setDiscountPercent.selector;
@@ -419,6 +479,7 @@ contract BatchNFTMinterNudgeDiscountLockableInvariantTest is StdInvariant, Nudge
         selectors[12] = NudgeDiscountLockableHandler.overflowBatch.selector;
         selectors[13] = NudgeDiscountLockableHandler.thirdPartySettle.selector;
         selectors[14] = NudgeDiscountLockableHandler.sweepUnmetered.selector;
+        selectors[15] = NudgeDiscountLockableHandler.donateAndBatch.selector;
         targetSelector(FuzzSelector({addr: address(handler), selectors: selectors}));
         targetContract(address(handler));
     }
@@ -465,11 +526,27 @@ contract BatchNFTMinterNudgeDiscountLockableInvariantTest is StdInvariant, Nudge
         assertTrue(handler.buyLeftStreamedPot(), "buyAndBurn moved streamedPotUSDC");
     }
 
-    /// @dev Story 041 (audit run 30 M-01 `pns30m1`): with a stream registered, after a batch or a
-    ///      lock's sweep the raw pot exceeds the metered pot by less than one step, so no lock can
-    ///      be admitted over unmetered steps.
-    function invariant_RawMinusMeteredBelowOneStep() public view {
-        assertTrue(handler.rawWithinOneStepOfMetered(), "raw - metered >= one step after a batch or sweep");
+    /// @dev Story 041 (audit run 30 M-01 `pns30m1`), tightened by story 042: with a stream
+    ///      registered, after a batch or a lock's sweep the raw pot exceeds the metered pot by less
+    ///      than `SWEEP_FLOOR_USDC` (1 USDC), and after a sweep `batchPotSteps() == potSteps()`.
+    function invariant_RawMinusMeteredBelowSweepFloor() public view {
+        assertTrue(
+            handler.rawWithinOneStepOfMetered(),
+            "raw - metered >= SWEEP_FLOOR_USDC after a batch or sweep, or batchPotSteps != potSteps"
+        );
+    }
+
+    /// @dev Story 042 (run-32 M-01 `pns31f2`): no batch ever mints more free NFTs than the metered
+    ///      whole steps `potSteps()` reported just before it.
+    function invariant_FreeNeverExceedsMeteredSteps() public view {
+        assertTrue(handler.freeWithinMeteredSteps(), "a batch minted more free than the metered potSteps()");
+    }
+
+    /// @dev Story 042: an atomic direct donation + batch never completes a step.
+    function invariant_DonationNeverCompletesStep() public view {
+        assertTrue(
+            handler.donationNeverCompletesStep(), "a same-tx donation raised a batch above pre-donation potSteps"
+        );
     }
 
     function afterInvariant() public view {
@@ -483,5 +560,6 @@ contract BatchNFTMinterNudgeDiscountLockableInvariantTest is StdInvariant, Nudge
         assertGt(handler.buysWithBurn(), 0, "TRIPWIRE: no buy ever burned");
         assertGt(handler.rallyCarryForwards(), 0, "TRIPWIRE: no rally carry-forward");
         assertGt(handler.sweeps(), 0, "TRIPWIRE: sweepUnmetered never called");
+        assertGt(handler.donateAndBatchCalls(), 0, "TRIPWIRE: donateAndBatch never called");
     }
 }

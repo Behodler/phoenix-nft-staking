@@ -26,17 +26,18 @@ interface IStepLockMinter {
     ///         ABI-encodes an address, so it satisfies this signature.
     function lockGate() external view returns (address);
 
-    /// @notice Sweep any UNMETERED pot of one step or more into the minter's `NudgeStreamerV2`
-    ///         discount-token stream (story 041, audit run 30 M-01 `pns30m1`, mitigation 1).
-    ///         Permissionless and non-reverting: it skips with no streamer, an unregistered stream,
-    ///         no excess, an unpriceable step, or an excess worth less than one step. `lock()` calls
-    ///         it before reading the pot, so after it the raw and metered pots agree to within one
-    ///         step.
+    /// @notice Sweep any UNMETERED pot of at least `SWEEP_FLOOR_USDC` (1 USDC raw, story 042) into
+    ///         the minter's `NudgeStreamerV2` discount-token stream (story 041, audit run 30 M-01
+    ///         `pns30m1`, mitigation 1). Permissionless and non-reverting: it skips with no streamer,
+    ///         an unregistered stream, no excess, an unpriceable step, or an excess below the floor.
+    ///         `lock()` calls it before reading the pot. Sub-floor dust left in place never counts
+    ///         toward a batch while a streamer is set (story 042: batches size from the metered pot).
     function sweepUnmetered() external;
 
-    /// @notice Uncapped whole RAW discount steps: `potSteps()` without the metered `min`, over the
-    ///         unswept pot (unreserved balance plus the un-flushed stream). Story 041 mitigation 2:
-    ///         the gate's ADMISSION BACKSTOP. `lock()` refuses a reservation below it
-    ///         (`StepLock__WouldBeLapsed(raw, reserved)`); lapse is never decided from it.
-    function rawPotSteps() external view returns (uint256);
+    /// @notice Uncapped whole steps the next batch would size from (story 042, audit run 32 M-01
+    ///         `pns31f2`; replaces story 041's `rawPotSteps`). With a streamer set it is the METERED
+    ///         figure and equals `potSteps()`; with no streamer it is the RAW pot (unreserved balance).
+    ///         The gate's ADMISSION BACKSTOP: `lock()` refuses a reservation below it
+    ///         (`StepLock__WouldBeLapsed(steps, reserved)`); lapse is never decided from it.
+    function batchPotSteps() external view returns (uint256);
 }

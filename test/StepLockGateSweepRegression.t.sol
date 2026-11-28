@@ -13,7 +13,13 @@ pragma solidity ^0.8.20;
 //  - mitigation 1: the minter sweeps any unmetered pot of one step or more into the
 //    `NudgeStreamerV2` stream (`sweepUnmetered`) at the start of every `batchMint` and every
 //    `StepLockGate.lock`, so it is metered back out to the public over the window;
-//  - mitigation 2 (backstop): `lock()` refuses a reservation below `minter.rawPotSteps()`.
+//  - mitigation 2 (backstop): `lock()` refuses a reservation below `minter.batchPotSteps()`.
+//
+//  Story 042 (audit run 32 M-01 `pns31f2`) amends the guards pinned here: the sweep floor is an
+//  absolute RAW 1 USDC (`SWEEP_FLOOR_USDC`, was one step), batches size from the METERED pot when a
+//  streamer is set (so an unregistered stream fails closed), `batchPotSteps()` (was `rawPotSteps()`)
+//  is that sizing figure, and a discount-token rescue spends unmetered USDC first. New regression
+//  tests for 042 live in `StepLockGateSweepFloorRegression.t.sol`.
 //
 //  Section 1 ports the audit PoC (`reports/30/pocs/M-01.diff`) with the exploit assertions
 //  flipped; section 2 re-runs it with the sweep bypassed to reproduce the finding's
@@ -104,7 +110,7 @@ contract StepLockGateSweepRegressionTest is StepLockGateIntegrationFixture {
         usdc.transfer(address(batch), 300e6);
         assertEq(_rawUSDC(), 320e6, "raw 32 steps");
         assertEq(batch.potSteps(), 2, "metered 2");
-        assertEq(batch.rawPotSteps(), 32, "backstop figure");
+        assertEq(batch.batchPotSteps(), 2, "story 042: the sizing figure models the sweep (metered only)");
 
         vm.expectEmit(address(batch));
         emit UnmeteredSwept(address(streamer), 300e6);
@@ -137,7 +143,7 @@ contract StepLockGateSweepRegressionTest is StepLockGateIntegrationFixture {
         assertEq(free, CAP);
         uint256 metered = batch.potSteps();
         assertEq(_rawUSDC(), 200e6, "same 200 USDC raw pot as the headline");
-        assertEq(batch.rawPotSteps(), metered, "fully metered");
+        assertEq(batch.batchPotSteps(), metered, "fully metered");
         assertGt(metered, 1);
 
         vm.prank(holder);
@@ -148,11 +154,12 @@ contract StepLockGateSweepRegressionTest is StepLockGateIntegrationFixture {
         assertEq(free, CAP, "public batch proceeds");
     }
 
-    /// @dev PoC test 3 (rescue footgun): a metered-first rescue of a mistaken transfer leaves
-    ///      190 USDC unmetered. Before: a 1-step lock froze 20 steps for 90 days. Now: the lock's
-    ///      own sweep moves the 190 USDC remainder into the stream, the lock is admitted over the
-    ///      1 metered step and lapses within ~1 day (1.9 steps a day).
-    function test_M01_RescueFootgun_lockSweepsRemainder_lapsesInADay() public {
+    /// @dev PoC test 3 (rescue footgun). Was (story 041): a metered-first rescue of a mistaken
+    ///      transfer cut the metered pot to 1 step and left 190 USDC unmetered, which the next lock
+    ///      swept. Story 042: the rescue spends the UNMETERED 190 USDC first, so the metered pot
+    ///      keeps its 20 steps (INV32-OBS-01 gone), nothing is left to sweep, and a 1-step lock is
+    ///      refused as born lapsed.
+    function test_M01_RescueFootgun_unmeteredFirst_meteredKept_lockRefused() public {
         _streamPot(20 * P0_USDC);
         assertEq(batch.potSteps(), 20);
         _donate(address(usdc), 1e6);
@@ -163,40 +170,44 @@ contract StepLockGateSweepRegressionTest is StepLockGateIntegrationFixture {
         vm.prank(owner);
         batch.rescueERC20(IERC20(address(usdc)), patron, 190e6); // refunded to the sender, not the owner
         assertEq(_rawUSDC(), 201e6);
-        assertEq(batch.streamedPotUSDC(), 10e6, "metered cut to 1 step by the metered-first debit");
-        assertEq(batch.rawPotSteps(), 20);
+        assertEq(batch.streamedPotUSDC(), 200e6, "unmetered-first debit: metered pot untouched");
+        assertEq(batch.batchPotSteps(), 20);
+        assertEq(batch.potSteps(), 20);
 
-        // 190 USDC unmetered: the 1 USDC tail is un-flushed stream, which counts on both sides.
-        vm.expectEmit(address(batch));
-        emit UnmeteredSwept(address(streamer), 190e6);
-        _lock(holder, 1, 1);
-        (,, bool live) = _lockState();
-        assertTrue(live, "admitted over the 1 metered step it can see");
-        assertEq(batch.rawPotSteps(), 1, "raw == metered after the sweep");
-        assertEq(_streamBuffer(), 190e6, "the remainder is public subsidy in the stream");
-
-        vm.warp(block.timestamp + 1 days);
-        assertGe(batch.potSteps(), 2, "lapsed within a day");
-        _lapsesOnBatch(other, 1);
+        uint256 buffer0 = _streamBuffer();
+        batch.sweepUnmetered();
+        assertEq(_streamBuffer(), buffer0, "nothing unmetered was left to sweep");
+        vm.prank(holder);
+        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__WouldBeLapsed.selector, 20, 1));
+        gate.lock(1, 1);
     }
 
     // =====================================================================
-    // 2. The finding's validator mutation, reproduced: sweep bypassed, backstop alone
+    // 2. The finding's validator mutation, reproduced: sweep bypassed, backstop alone.
+    //    Story 042: with a streamer set, batches size from the METERED pot, so a bypassed sweep
+    //    (equivalently, an unregistered stream) fails closed: the unswept USDC is not batchable by
+    //    anyone, `batchPotSteps() == potSteps()`, and a lock over it hides nothing a batch could pay.
     // =====================================================================
 
-    function test_M01_BackstopAlone_headlineRefusedAtLock_19() public {
+    function test_M01_BackstopAlone_headline_failsClosed_lockAdmitted() public {
         _bypassSweep();
         _streamPot(2 * P0_USDC);
         vm.prank(patron);
         usdc.transfer(address(batch), 300e6);
         (, uint256 free,) = _batchAs(publicMinter);
-        assertEq(free, CAP, "no sweep: the capped batch spends the metered pot first");
+        assertEq(free, 2, "no sweep: the batch pays only the metered pot (fail-closed)");
         assertEq(batch.potSteps(), 0);
-        assertEq(_rawUSDC(), 200e6);
+        assertEq(_rawUSDC(), 300e6, "the unswept transfer is parked, not batchable");
+        assertEq(batch.batchPotSteps(), 0, "the sizing figure agrees with potSteps");
 
-        vm.prank(holder);
-        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__WouldBeLapsed.selector, 19, 1));
-        gate.lock(1, 1);
+        _lock(holder, 1, 1);
+        (,, bool live) = _lockState();
+        assertTrue(live, "admitted: nothing batchable is hidden from the gate");
+
+        // Once the sweep works again (stream readable), the transfer is streamed to the public.
+        vm.clearMockedCalls();
+        batch.sweepUnmetered();
+        assertEq(_streamBuffer(), 300e6);
     }
 
     function test_M01_BackstopAlone_rescueRefusedAtLock_20() public {
@@ -208,7 +219,7 @@ contract StepLockGateSweepRegressionTest is StepLockGateIntegrationFixture {
         usdc.transfer(address(batch), 190e6);
         vm.prank(owner);
         batch.rescueERC20(IERC20(address(usdc)), patron, 190e6);
-        assertEq(batch.potSteps(), 1);
+        assertEq(batch.potSteps(), 20, "story 042: unmetered-first rescue keeps the metered pot");
 
         vm.prank(holder);
         vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__WouldBeLapsed.selector, 20, 1));
@@ -289,15 +300,21 @@ contract StepLockGateSweepRegressionTest is StepLockGateIntegrationFixture {
         assertTrue(live);
     }
 
-    function test_GuardA_unregisteredStream_batchAndLockSucceed_nothingSwept() public {
+    /// @dev Story 042 flip (was `..._batchAndLockSucceed_nothingSwept`): a streamer set with no
+    ///      discount-token stream registered FAILS CLOSED. Nothing is swept (guard (a): no revert),
+    ///      and the direct pot is not batchable (batches size from the metered pot, which is 0),
+    ///      so a batch reverts `NoDiscountAvailable`. A lock is admitted (nothing batchable).
+    function test_GuardA_unregisteredStream_batchFailsClosed_lockSucceeds_nothingSwept() public {
         NudgeStreamerV2 fresh = new NudgeStreamerV2(owner);
         vm.prank(owner);
         batch.setNudgeStreamer(address(fresh)); // no USDC stream registered there
         _fundPot(3 * P0_USDC);
         batch.sweepUnmetered();
         assertEq(batch.availablePotUSDC(), 3 * P0_USDC, "unregistered: not swept");
-        (, uint256 free,) = _batchAs(other);
-        assertEq(free, 3);
+        assertEq(_previewFor(other).free, 0, "the quote is fail-closed too");
+        vm.prank(other);
+        vm.expectRevert(BatchNFTMinterNudgeDiscountLockable.BatchMint__NoDiscountAvailable.selector);
+        batch.batchMint(1, 0, recipient, type(uint256).max, _bonusTokens(), _zeros());
         assertEq(usdc.balanceOf(address(fresh)), 0);
         _lock(holder, 1, 1);
         (,, bool live) = _lockState();
@@ -316,31 +333,39 @@ contract StepLockGateSweepRegressionTest is StepLockGateIntegrationFixture {
     }
 
     // =====================================================================
-    // 5. Guard (b, minter side): fixed one-step floor
+    // 5. Guard (b, minter side): story 042's absolute RAW 1 USDC floor (was: one step)
     // =====================================================================
 
-    function test_GuardB_subStepExcess_leftInPlace_exactStep_swept() public {
-        _fundPot(P0_USDC - 1);
+    function test_GuardB_subFloorExcess_leftInPlace_exactFloor_swept() public {
+        assertEq(batch.SWEEP_FLOOR_USDC(), 1e6);
+        _fundPot(1e6 - 1);
+        vm.recordLogs();
         batch.sweepUnmetered();
-        assertEq(batch.availablePotUSDC(), P0_USDC - 1, "below one step: left in place");
+        assertEq(vm.getRecordedLogs().length, 0, "no UnmeteredSwept below the floor");
+        assertEq(batch.availablePotUSDC(), 1e6 - 1, "below 1 USDC: left in place");
         assertEq(_streamBuffer(), 0);
 
-        _fundPot(1); // exactly one step (tin 0, P0 = 10 USDC)
+        _fundPot(1); // exactly 1 USDC
         vm.expectEmit(address(batch));
-        emit UnmeteredSwept(address(streamer), P0_USDC);
+        emit UnmeteredSwept(address(streamer), 1e6);
         batch.sweepUnmetered();
-        assertEq(batch.availablePotUSDC(), 0, "one step: swept");
-        assertEq(_streamBuffer(), P0_USDC);
+        assertEq(batch.availablePotUSDC(), 0, "at the floor: swept");
+        assertEq(_streamBuffer(), 1e6);
     }
 
-    function test_GuardB_floorMeasuredNetOfTin() public {
-        psm.setTin(0.01e18); // 1% PSM fee: 10 USDC nets 9.9 USD < one step
-        _fundPot(P0_USDC);
+    /// @dev Replaces story 041's `test_GuardB_floorMeasuredNetOfTin`: the floor is RAW and ignores
+    ///      the PSM `tin`. With a 1% fee, exactly 1 USDC (which nets 0.99 USD) is still swept.
+    function test_GuardB_floorIsRaw_ignoresTin() public {
+        psm.setTin(0.01e18);
+        _fundPot(1e6);
+        vm.expectEmit(address(batch));
+        emit UnmeteredSwept(address(streamer), 1e6);
         batch.sweepUnmetered();
-        assertEq(batch.availablePotUSDC(), P0_USDC, "net of tin below one step: left in place");
-        _fundPot(P0_USDC / 10); // 11 USDC nets 10.89 USD >= one step
+        assertEq(batch.availablePotUSDC(), 0, "1 USDC raw is swept whatever the tin");
+        psm.setTin(0.5e18);
+        _fundPot(1e6 - 1);
         batch.sweepUnmetered();
-        assertEq(batch.availablePotUSDC(), 0);
+        assertEq(batch.availablePotUSDC(), 1e6 - 1, "and below 1 USDC raw is left whatever the tin");
     }
 
     // =====================================================================
@@ -482,26 +507,37 @@ contract StepLockGateSweepRegressionTest is StepLockGateIntegrationFixture {
         gate.lock(1, 1);
     }
 
-    function test_Backstop_unregisteredStream() public {
+    /// @dev Story 042 flip: with an unregistered stream batches size from the (zero) metered pot,
+    ///      so `batchPotSteps() == potSteps() == 0` and the lock is admitted; the parked USDC is not
+    ///      batchable by anyone (fail-closed) until the owner registers the stream.
+    function test_Backstop_unregisteredStream_lockSucceeds() public {
         NudgeStreamerV2 fresh = new NudgeStreamerV2(owner);
         vm.prank(owner);
         batch.setNudgeStreamer(address(fresh));
         _fundPot(5 * P0_USDC);
-        vm.prank(holder);
-        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__WouldBeLapsed.selector, 5, 1));
-        gate.lock(1, 1);
+        assertEq(batch.batchPotSteps(), 0);
+        _lock(holder, 1, 1);
+        (,, bool live) = _lockState();
+        assertTrue(live);
     }
 
-    /// @dev 1.5 metered steps plus 0.6 unmetered (below the floor, so not swept): raw 2.1 floors
-    ///      to 2 while metered floors to 1. Without the backstop a 1-step lock would be admitted.
+    /// @dev Story 042: the rounding-lift backstop, kept in NO-STREAMER mode (with a streamer set
+    ///      `batchPotSteps == potSteps`, so `WouldBeLapsed` cannot fire on it there). 1.5 steps are
+    ///      streamed, settled and credited as metered when the streamer is unset; 0.6 of a step then
+    ///      arrives directly (nothing sweeps with no streamer). Raw 2.1 steps floors to 2 while
+    ///      metered floors to 1: raw sizing would pay 2 steps, so a 1-step lock must be refused.
     function test_Backstop_subFloorExcess_roundingLiftsRaw() public {
         _streamPot(15e6);
+        _donate(address(usdc), 1); // settle the released 1.5 steps onto the minter
+        vm.prank(owner);
+        batch.setNudgeStreamer(address(0)); // credits the settled 1.5 steps as metered
+        assertEq(batch.streamedPotUSDC(), 15e6);
         _fundPot(6e6);
-        assertEq(batch.potSteps(), 1);
-        assertEq(batch.rawPotSteps(), 2);
+        assertEq(batch.potSteps(), 1, "metered 1.5 steps floors to 1");
+        assertEq(batch.batchPotSteps(), 2, "raw sizing: 2.1 steps floors to 2");
         vm.prank(holder);
         vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__WouldBeLapsed.selector, 2, 1));
         gate.lock(1, 1);
-        assertEq(batch.availablePotUSDC(), 6e6, "sub-floor: not swept");
+        assertEq(batch.availablePotUSDC(), 21e6, "no streamer: not swept");
     }
 }

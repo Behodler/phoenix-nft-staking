@@ -231,8 +231,14 @@ contract StepLockGateH01RegressionTest is StepLockGateIntegrationFixture {
         vm.prank(address(attacker));
         usdc.transfer(address(batch), donation);
 
-        // Raw pot is now > R steps, metered pot still k: the lock stays live.
-        assertGt(batch.rawPotSteps(), R, "raw pot exceeds the reservation");
+        // Raw pot is now > R steps, metered pot still k: the lock stays live. Story 042: the
+        // batch-sizing figure models the sweep and the metered sizing, so it is k too.
+        assertGt(
+            (batch.availablePotUSDC() + streamer.pendingStream(address(batch), address(usdc))) / P0_REAL_USDC,
+            R,
+            "raw pot exceeds the reservation"
+        );
+        assertEq(batch.batchPotSteps(), K_EARLY, "story 042: batches size from the metered pot");
         assertEq(batch.potSteps(), K_EARLY, "metered pot unchanged by the donation");
         (,,,,, uint256 potUSD,,) = batch.previewBatchFor(holder);
         assertEq(potUSD / P0_REAL, K_EARLY, "the holder's quote models the sweep: metered pot only");

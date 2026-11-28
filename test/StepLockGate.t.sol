@@ -1031,7 +1031,7 @@ contract StepLockGateTest is Test {
     function test_Lock_rawBackstop_rawAboveReserved_revertsWouldBeLapsedRaw() public {
         _enable();
         batch.setPotSteps(1); // metered admits a 2-step lock...
-        batch.setRawPotSteps(3); // ...but the raw pot holds 3 whole steps
+        batch.setBatchPotSteps(3); // ...but the batch-sizing pot (raw, no streamer) holds 3 whole steps
         uint256[6] memory before = _balances(alice);
         vm.prank(alice);
         vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__WouldBeLapsed.selector, 3, 2));
@@ -1044,7 +1044,7 @@ contract StepLockGateTest is Test {
     function test_Lock_rawBackstop_rawEqualsReserved_admits() public {
         _enable();
         batch.setPotSteps(1);
-        batch.setRawPotSteps(3);
+        batch.setBatchPotSteps(3);
         _lock(alice, 1, 3);
         (address holder, uint256 reserved) = _lockState();
         assertEq(holder, alice);
@@ -1054,7 +1054,7 @@ contract StepLockGateTest is Test {
     function test_Lock_rawBackstop_appliesToExtension() public {
         _enable();
         _lock(alice, 1, 1);
-        batch.setRawPotSteps(4); // metered still 0: the lock is live
+        batch.setBatchPotSteps(4); // metered still 0: the lock is live
         vm.prank(alice);
         vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__WouldBeLapsed.selector, 4, 3));
         gate.lock(1, 2);
@@ -1066,7 +1066,7 @@ contract StepLockGateTest is Test {
     function test_Authorize_ignoresRawPot_lapseStaysMetered() public {
         _enable();
         _lock(alice, 1, 2);
-        batch.setRawPotSteps(40); // raw far past reserved: irrelevant to lapse
+        batch.setBatchPotSteps(40); // sizing figure far past reserved: irrelevant to lapse
         vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__Locked.selector, alice, 2));
         _authorize(bob, 2); // metered 2 <= reserved: still live
         (,, bool live) = gate.lockInfo();
