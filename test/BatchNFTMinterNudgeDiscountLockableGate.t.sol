@@ -552,14 +552,15 @@ contract BatchNFTMinterNudgeDiscountLockableGateTest is NudgeDiscountLockableFix
     ///      `availablePotUSDC`/`previewBatch`) but never counts toward `potSteps` or the figure
     ///      handed to `authorize`. Story 041 (`pns30m1`): this holds only while NO stream is
     ///      registered (here: no streamer at all), because then the entry sweep is skipped (guard
-    ///      (a)) and the direct transfer stays as unmetered pot. `rawPotSteps()` reports it, so the
-    ///      gate's admission backstop sees it. With a stream registered the same transfer is swept
+    ///      (a)) and the direct transfer stays as unmetered pot. Story 042: with no streamer batches
+    ///      size from the RAW pot (predecessor mode), so `batchPotSteps()` reports it and the gate's
+    ///      admission backstop sees it. With a stream registered the same transfer is swept
     ///      into the stream instead (see `StepLockGateSweepRegression.t.sol`).
     function test_PotSteps_directFundingNotMetered_butFundsBatch() public {
         _fundPot(15 * P0_USDC);
         assertEq(batch.availablePotUSDC(), 15 * P0_USDC, "raw pot");
         assertEq(batch.potSteps(), 0, "direct mint is not metered");
-        assertEq(batch.rawPotSteps(), 15, "story 041: the raw backstop figure sees it");
+        assertEq(batch.batchPotSteps(), 15, "story 041: the raw backstop figure sees it");
         batch.sweepUnmetered(); // no streamer: a no-op, never a revert
         assertEq(batch.availablePotUSDC(), 15 * P0_USDC, "nothing swept without a streamer");
         (uint256 f,,,,,,) = batch.previewBatch();
@@ -605,37 +606,59 @@ contract BatchNFTMinterNudgeDiscountLockableGateTest is NudgeDiscountLockableFix
         _assertMeteredWithinPot();
     }
 
-    /// @dev Story 041 (`pns30m1`): with a stream registered, a direct transfer of a step or more
-    ///      is swept into the stream at batch entry, so the unmetered part a batch can see is
-    ///      always below one step. Here 5 streamed steps plus a SUB-STEP direct half step (left in
-    ///      place by the one-step floor): a 4-step capped batch spends the metered pot first
-    ///      (metered 1 step, raw 1.5 left), and the next, uncapped batch reserves the whole 1.5-step
-    ///      pot, so the metered debit saturates at zero.
-    function test_Metered_batchDebit_saturating_spendsMeteredFirst() public {
-        _streamPot(5 * P0_USDC);
-        _fundPot(P0_USDC / 2);
+    /// @dev Story 042 (audit run 32 M-01 `pns31f2`, (B)), rewritten from story 041's
+    ///      "batch debit saturating, spends metered first": with a streamer set, batches size from
+    ///      the METERED pot, so the batch debit is EXACT (`streamedPotUSDC` falls by exactly
+    ///      `reservedUSDC`) and parked sub-floor dust (`< SWEEP_FLOOR_USDC`) is never spent by a
+    ///      batch. 5.5 streamed steps plus 0.5 USDC of direct dust (below the 1 USDC floor, left in
+    ///      place): a 4-step capped batch reserves 40 USDC of metered pot; the next, uncapped batch
+    ///      reserves exactly the 1.5 metered steps left; the dust survives both. The saturating
+    ///      debit is still reachable in no-streamer mode (raw sizing), pinned at the end.
+    function test_Metered_batchDebit_exact_dustUntouched() public {
+        uint256 dust = 5e5;
+        _streamPot(5 * P0_USDC + P0_USDC / 2);
+        _fundPot(dust);
         _cfg(4, 3, 0);
-        _batchAs(caller, 0); // reserves 4 steps of the 5.5-step pot, metered first
-        assertEq(_potStreamer.totalStreamed(address(batch), address(usdc)), 5 * P0_USDC, "nothing swept");
-        assertEq(batch.availablePotUSDC(), P0_USDC + P0_USDC / 2, "1.5 steps left");
-        assertEq(batch.streamedPotUSDC(), P0_USDC, "metered spent first: 1 metered step left");
+        _batchAs(caller, 0);
+        assertEq(_potStreamer.totalStreamed(address(batch), address(usdc)), 5 * P0_USDC + P0_USDC / 2, "dust not swept");
+        assertEq(batch.pendingBuyUSDC(), 4 * P0_USDC, "reserve = 4 metered steps");
+        assertEq(batch.streamedPotUSDC(), P0_USDC + P0_USDC / 2, "exact debit: 5.5 - 4 metered steps left");
+        assertEq(batch.availablePotUSDC(), P0_USDC + P0_USDC / 2 + dust, "1.5 metered steps + the dust");
         _assertMeteredWithinPot();
 
         _cfg(7, 3, 0);
-        _batchAs(caller, 0); // reserves the whole 1.5-step pot
-        assertEq(batch.streamedPotUSDC(), 0, "saturates at zero");
-        assertEq(batch.availablePotUSDC(), 0);
+        _batchAs(caller, 0); // uncapped: reserves the whole METERED pot, not the dust
+        assertEq(batch.pendingBuyUSDC(), 5 * P0_USDC + P0_USDC / 2, "exactly the metered pot reserved");
+        assertEq(batch.streamedPotUSDC(), 0, "exact debit to zero, no saturation needed");
+        assertEq(batch.availablePotUSDC(), dust, "the dust is untouched by batches");
         assertEq(batch.potSteps(), 0);
+        (uint256 f,,,,,,) = batch.previewBatch();
+        assertEq(f, 0, "the dust is not batchable");
         _assertMeteredWithinPot();
 
-        // And with a step or more of direct funding, the batch sweeps it into the stream instead.
+        // And with 1 USDC or more of direct funding, the sweep moves it into the stream instead.
         _fundPot(5 * P0_USDC);
         uint256 buffer0 = _buffer();
         Preview memory p = _previewFor(caller);
         assertEq(p.total, 0, "the preview models the sweep: nothing metered, nothing to batch");
         batch.sweepUnmetered();
-        assertEq(_buffer(), buffer0 + 5 * P0_USDC, "direct steps swept into the stream buffer");
+        assertEq(_buffer(), buffer0 + 5 * P0_USDC + dust, "direct USDC and the dust swept together");
         assertEq(batch.availablePotUSDC(), 0);
+        _assertMeteredWithinPot();
+
+        // No-streamer mode keeps the predecessor's raw sizing: a batch can then spend unmetered
+        // pot, and the metered debit saturates at zero.
+        vm.warp(block.timestamp + 20 days);
+        _thirdPartySettle(); // land the swept USDC back as metered pot (credited on the next batch)
+        vm.prank(owner);
+        batch.setNudgeStreamer(address(0)); // credits on the way out
+        uint256 m = batch.streamedPotUSDC();
+        assertEq(m, 5 * P0_USDC + dust, "metered back");
+        _fundPot(3 * P0_USDC); // unmetered: raw sizing pays it
+        _cfg(50, 3, 0);
+        (, uint256 free,) = _batchAs(caller, 0);
+        assertEq(free, 8, "raw sizing: 5.05 metered + 3 direct steps");
+        assertEq(batch.streamedPotUSDC(), 0, "the debit (> metered) saturates at zero");
         _assertMeteredWithinPot();
     }
 
@@ -643,25 +666,29 @@ contract BatchNFTMinterNudgeDiscountLockableGateTest is NudgeDiscountLockableFix
         (, buffer,,) = _potStreamer.streams(address(batch), address(usdc));
     }
 
-    function test_Metered_rescueDebit_saturating() public {
+    /// @dev Story 042 (`rescueERC20` debit order): a discount-token rescue spends the UNMETERED
+    ///      part of the unreserved pot first, then the metered pot (saturating at zero, which only
+    ///      a rescue of more than the metered pot can reach). Was (story 038/041): metered first,
+    ///      leaving an unmetered remainder for the next sweep.
+    function test_Metered_rescueDebit_unmeteredFirst_thenSaturating() public {
         _streamPot(5 * P0_USDC);
         _thirdPartySettle(); // land the streamed USDC on the minter (un-flushed USDC is not pot yet)
         _fundPot(5 * P0_USDC);
         vm.startPrank(owner);
         batch.rescueERC20(IERC20(address(usdc)), owner, 2 * P0_USDC);
-        assertEq(batch.streamedPotUSDC(), 3 * P0_USDC, "rescue credits, then debits metered first");
+        assertEq(batch.streamedPotUSDC(), 5 * P0_USDC, "rescue credits, then spends the 5 unmetered steps first");
         batch.rescueERC20(IERC20(address(usdc)), owner, 6 * P0_USDC);
+        assertEq(batch.streamedPotUSDC(), 2 * P0_USDC, "3 unmetered + 3 metered: exact metered debit");
+        batch.rescueERC20(IERC20(address(usdc)), owner, 2 * P0_USDC);
         vm.stopPrank();
-        assertEq(batch.streamedPotUSDC(), 0, "saturates");
-        assertEq(batch.availablePotUSDC(), 2 * P0_USDC);
+        assertEq(batch.streamedPotUSDC(), 0, "metered spent to zero");
+        assertEq(batch.availablePotUSDC(), 0);
         _assertMeteredWithinPot();
 
-        // Story 041 (`pns30m1`): the 2 unmetered steps the metered-first rescue left behind are
-        // swept into the stream by the next sweep (any batch or lock, or anyone).
+        // Nothing unmetered left behind: the sweep has nothing to move.
         uint256 buffer0 = _buffer();
         batch.sweepUnmetered();
-        assertEq(_buffer(), buffer0 + 2 * P0_USDC, "remainder swept into the stream");
-        assertEq(batch.availablePotUSDC(), 0);
+        assertEq(_buffer(), buffer0, "no remainder to sweep");
         _assertMeteredWithinPot();
     }
 
@@ -778,8 +805,9 @@ contract BatchNFTMinterNudgeDiscountLockableGateTest is NudgeDiscountLockableFix
         assertEq(m, 5 * P0_USDC, "credited on the way out");
         _fundPot(10 * P0_USDC);
         assertEq(batch.potSteps(), 5, "direct funding does not raise it");
-        // Story 041: with no streamer the sweep is skipped (guard (a)); the raw backstop sees it.
-        assertEq(batch.rawPotSteps(), 15, "raw = 5 metered + 10 direct");
+        // Story 041: with no streamer the sweep is skipped (guard (a)). Story 042: with no streamer
+        // batches size from the RAW pot, and the backstop figure is that raw pot.
+        assertEq(batch.batchPotSteps(), 15, "raw = 5 metered + 10 direct");
         batch.sweepUnmetered();
         assertEq(batch.availablePotUSDC(), 15 * P0_USDC, "no streamer: nothing swept");
         _cfg(2, 3, 0);

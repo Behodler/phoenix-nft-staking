@@ -34,15 +34,22 @@ import {IStepLockGate} from "./interfaces/IStepLockGate.sol";
 ///         them) and `previewBatchFor(caller)`. Story 038 (audit run 29 H-01): the gate decides
 ///         lapse from the METERED pot `min(streamedPotUSDC, pot)`, credited from
 ///         `NudgeStreamerV2.totalStreamed`, so `nudgeStreamer` must be a V2 streamer (or unset);
-///         payouts still use the raw pot. Story 041 (audit run 30 M-01 `pns30m1`): unmetered pot
-///         of one step or more is swept into the stream (`sweepUnmetered`) at the start of every
-///         `batchMint` and `StepLockGate.lock`, so the raw and metered pots agree to within one
-///         step; `rawPotSteps()` exposes the unswept raw figure as the gate's admission backstop.
+///         Story 041 (audit run 30 M-01 `pns30m1`): unmetered pot is swept into the stream
+///         (`sweepUnmetered`) at the start of every `batchMint` and `StepLockGate.lock`. Story 042
+///         (audit run 32 M-01 `pns31f2`): the sweep floor is an absolute RAW 1 USDC
+///         (`SWEEP_FLOOR_USDC`), and with a streamer set every batch is SIZED AND PAID from the
+///         METERED pot, so a direct transfer of any size never counts toward a batch in the
+///         transaction it lands (sub-floor dust simply stays parked). With no streamer the raw pot
+///         sizes batches (predecessor mode); with a streamer set but no discount-token stream
+///         registered nothing is batchable (fail-closed). `batchPotSteps()` exposes the batch-sizing
+///         figure as the gate's admission backstop.
 ///         With `lockGate == address(0)` (and no streamer) this contract behaves exactly
 ///         like its predecessor. See `docs/multi-token-nudge.md` §10 and phase-2-staging
 ///         `docs/NudgeLock/step-lock-plan.md` §3.2.
 ///
 ///         The text below is the predecessor's, unchanged except where it names this contract.
+///         Where it says "the pot", read the batch-sizing pot: with a streamer set that is the
+///         METERED pot (story 042).
 ///
 ///         Successor to `BatchNFTMinterMultiToken` (story 033, design revision 2). The USDC
 ///         nudge pot no longer pays out to a winner-take-all batcher; instead it SETS a
@@ -145,10 +152,12 @@ import {IStepLockGate} from "./interfaces/IStepLockGate.sol";
 ///      A third figure, `streamedPotUSDC` (story 038), is the METERED part of the live pot: the
 ///      lock gate's lapse test reads only it (capped by the pot), never the raw balance.
 ///      Story 041 (audit run 30 M-01 `pns30m1`): the minter keeps ONE notion of pot. Any
-///      unmetered excess of at least one step (a direct transfer, a metered-first rescue
-///      remainder, streamer-switch residue) is swept into the `NudgeStreamerV2` stream by
+///      unmetered excess of at least `SWEEP_FLOOR_USDC` (story 042: 1 USDC raw; a direct
+///      transfer, streamer-switch residue) is swept into the `NudgeStreamerV2` stream by
 ///      `sweepUnmetered` at the start of every `batchMint` and every `StepLockGate.lock`, and
-///      metered back out to the public over the stream window. Direct transfers are therefore
+///      metered back out to the public over the stream window. Story 042: with a streamer set,
+///      batches are sized from the metered pot only, so unswept sub-floor dust is never spent by
+///      a batch. Direct transfers are therefore
 ///      PUBLIC SUBSIDY delivered over the window; a mistaken one is refunded with
 ///      `NudgeStreamerV2.rescueFromStream`, never to the owner.
 ///
@@ -188,6 +197,20 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
     ///         and the paid loop — the only path through which an NFTMinterV2 pause or per-index
     ///         `disabled` flag halts a batch — always runs first.
     uint8 public constant MAX_DISCOUNT_PERCENT = 99;
+
+    /// @notice Story 042 (audit run 32 M-01 `pns31f2`, fix-pending `pns30m1`): unmetered
+    ///         discount-token excess below this RAW amount (1 USDC, 6dp) is left in place by the
+    ///         sweep; at or above it, it is swept into the `NudgeStreamerV2` stream. Hardcoded by
+    ///         owner decision (no setter, no event) and compared against the raw excess, never net
+    ///         of the PSM `tin`. Left-in-place dust is harmless: with a streamer set, batches are
+    ///         sized from the METERED pot, so unswept USDC of any size never counts toward a batch.
+    ///
+    ///         CONFIG COUPLING: the streamer's `minRestart(discountToken)` MUST be `<=` this floor
+    ///         (phStaging2 sets exactly `1e6`). Then every swept deposit has
+    ///         `received >= minRestart`, so every sweep restarts the stream window. A larger
+    ///         `minRestart` would let sweeps in `[SWEEP_FLOOR_USDC, minRestart)` extend the buffer
+    ///         without restarting the window, releasing at the old (possibly dust) rate.
+    uint256 public constant SWEEP_FLOOR_USDC = 1e6;
 
     /// @notice Trusted, owner-configured NFT minter every `batchMint` forwards
     ///         to. `address(0)` disables `batchMint`.
@@ -274,8 +297,10 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
     ///         (batch reserves and discount-token rescues, metered USDC spent first). The lock
     ///         gate's lapse test uses `min(streamedPotUSDC, pot)`, so a direct transfer can never
     ///         advance a lapse in the transaction it lands. Story 041 (`pns30m1`): a direct
-    ///         transfer of one step or more is swept into the stream by the next `batchMint` or
-    ///         `lock` and comes back through this figure over the stream window. Always
+    ///         transfer of at least 1 USDC (story 042's `SWEEP_FLOOR_USDC`) is swept into the stream by the
+    ///         next `batchMint` or `lock` and comes back through this figure over the stream
+    ///         window. Story 042: with a streamer set, batches are sized from this figure and debit
+    ///         it exactly (rescues spend unmetered USDC first). Always
     ///         `<= availablePotUSDC()`.
     uint256 public streamedPotUSDC;
     /// @dev Last-seen `INudgeStreamerV2(nudgeStreamer).totalStreamed(this, discountToken)`.
@@ -504,7 +529,9 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
     ///         old streamer but never credited, or the new streamer's checkpoint jump) is swept into
     ///         the NEW streamer's stream by the next `batchMint` or `lock`, provided a discount-token
     ///         stream is registered there. With no streamer, or an unregistered stream, the sweep is
-    ///         skipped and the raw-pot admission backstop (`rawPotSteps`) guards `lock()` instead.
+    ///         skipped. Story 042: with no streamer batches size from the raw pot and the backstop
+    ///         (`batchPotSteps`) sees it; with an unregistered stream nothing is batchable (batches
+    ///         size from the metered pot), so register the stream before batching resumes.
     function setNudgeStreamer(address newStreamer) external onlyOwner {
         _creditStreamed();
         uint256 t;
@@ -572,22 +599,25 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
     ///         it. All other tokens are unrestricted. Stays callable while paused.
     ///
     ///         Story 041 (audit run 30 M-01 `pns30m1`): this is NOT the refund path for a mistaken
-    ///         discount-token transfer. Any unmetered excess of one step or more is swept into the
-    ///         `NudgeStreamerV2` stream by the next `batchMint` or `StepLockGate.lock`
-    ///         (`sweepUnmetered`), and is refunded from there with
-    ///         `NudgeStreamerV2.rescueFromStream` (never to the owner). Nor is this rescue the remedy
-    ///         for a lock taken over an unmetered pot: after a sweep there is no unmetered pot (only a
-    ///         sub-step remainder), and the raw-pot admission backstop (`rawPotSteps`) refuses such a
-    ///         lock anyway. A discount-token rescue still debits the metered pot first; the resulting
-    ///         unmetered remainder is swept on the next batch or lock.
+    ///         discount-token transfer of 1 USDC or more: that is swept into the `NudgeStreamerV2`
+    ///         stream by the next `batchMint` or `StepLockGate.lock` (`sweepUnmetered`), and is
+    ///         refunded from there with `NudgeStreamerV2.rescueFromStream` (never to the owner).
+    ///         Story 042: a discount-token rescue debits the UNMETERED part
+    ///         (`unreserved - streamedPotUSDC`) first and only the excess from the metered pot, so
+    ///         parked sub-floor dust can be rescued without eating metered value or resetting lapse
+    ///         progress, and `streamedPotUSDC <= availablePotUSDC()` is preserved.
     function rescueERC20(IERC20 token, address to, uint256 amount) external onlyOwner {
         if (to == address(0)) revert Rescue__ZeroRecipient();
         if (address(token) == address(discountToken) && address(token) != address(0)) {
             uint256 unreserved = token.balanceOf(address(this)) - pendingBuyUSDC;
             if (amount > unreserved) revert Rescue__ReservedFunds(amount, unreserved);
-            // Story 038: count any settle not yet credited, then spend the metered pot first.
+            // Story 038: count any settle not yet credited. Story 042: then spend the UNMETERED
+            // part (`unreserved - metered`) first, so parked sub-floor dust is rescued without
+            // eating metered value (metered <= raw is preserved and lapse progress is untouched).
             _creditStreamed();
-            _debitStreamed(amount);
+            uint256 metered = streamedPotUSDC;
+            uint256 unmetered = unreserved > metered ? unreserved - metered : 0;
+            _debitStreamed(amount > unmetered ? amount - unmetered : 0);
         }
         token.safeTransfer(to, amount);
         emit Rescued(address(token), to, amount);
@@ -752,8 +782,9 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
 
     /// @notice Preview the batch the next `batchMint` would execute, through the SAME maths.
     /// @dev    AN ESTIMATE. The pot here is `balance - pendingBuyUSDC + pendingStream(this,
-    ///         discountToken)`; front-running and further stream accrual can change it, which
-    ///         is exactly why `batchMint` takes `expectedTotal` and `maxPayment`. When
+    ///         discountToken)`, less what the entry sweep would move and, with a streamer set,
+    ///         capped by the metered pot (story 042, `_sizingPotUSDCView`); front-running and
+    ///         further stream accrual can change it, which is exactly why `batchMint` takes `expectedTotal` and `maxPayment`. When
     ///         misconfigured, or when `free == 0`, the batch fields are zero rather than a
     ///         revert, while `potUSD` and `nextStepUSDC` are still returned where computable so
     ///         a UI can render "pot too small".
@@ -763,12 +794,18 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
     /// @return paidCost     The caller's cost (18dp prime token); a sound `maxPayment` floor.
     /// @return owed         phUSD added to `pendingStakerPhUSD`.
     /// @return potUSD       The pot in USD (18dp), net of the PSM `tin`. UNCAPPED: the whole
-    ///                      live pot, not just the part this batch would reserve.
+    ///                      pot the batch is sized from, not just the part it would reserve.
+    ///                      Story 042: with a streamer set this is METERED USD; a direct
+    ///                      transfer never advances it in the same transaction.
     /// @return nextStepUSDC Additional USDC (6dp, rounded up) needed for the UNCAPPED
     ///                      `potFree = potUSD / P0` to reach `potFree + 1`. Below the cap that
     ///                      is "USDC until `free + 1`"; at or above the cap `free` is pinned at
     ///                      `maxFreePerBatch`, so it means "USDC until `overflowFree + 1`" (one
     ///                      boost point needs `overflowNFTsPerBoostPoint` such steps).
+    ///                      Story 042: with a streamer set it is measured against the METERED
+    ///                      pot, so it is the METERED inflow still needed; a direct transfer of
+    ///                      that size does not deliver it in the same transaction (it is swept,
+    ///                      or parked below 1 USDC, and meters in over the stream window).
     ///
     ///         The batch is computed with the cap and the LIVE boost, so `total` is the
     ///         `expectedTotal` to pass together with `quotedBoost = previewBoost().boost`.
@@ -834,35 +871,42 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
         return _lapseStepsView(c, conv, tin);
     }
 
-    /// @notice Uncapped whole RAW discount steps in the pot: `potSteps()` without the metered
-    ///         `min` (story 041, audit run 30 M-01 `pns30m1`, mitigation 2).
-    /// @dev    The live pot (`balance - pendingBuyUSDC`) PLUS the un-flushed discount-token stream,
-    ///         UNSWEPT (any unmetered excess is counted as it sits), converted with the PSM's sell
-    ///         maths and divided by the current `P0`. This is the ADMISSION BACKSTOP figure:
-    ///         `StepLockGate.lock` refuses a reservation smaller than it, so no lock can be born
-    ///         over steps the metered lapse test cannot see. With the sweep in place it equals
-    ///         `potSteps()` except when the sweep is skipped (no streamer, unregistered stream, or a
-    ///         sub-step remainder that rounding lifts over a step boundary). Lapse is NOT decided
-    ///         from it. Returns 0 when not computable, exactly as `potSteps()`.
-    function rawPotSteps() external view returns (uint256) {
+    /// @notice Uncapped whole discount steps the next `batchMint` would size its batch from (story
+    ///         042, audit run 32 M-01 `pns31f2`; replaces story 041's `rawPotSteps`).
+    /// @dev    The sizing pot (`_sizingPotUSDCView`): the live pot (`balance - pendingBuyUSDC`)
+    ///         PLUS the un-flushed discount-token stream, minus what the entry sweep would move; with
+    ///         a streamer set, capped by the METERED pot exactly as `batchMint` caps it. Converted with
+    ///         the PSM's sell maths and divided by the current `P0`. This is the ADMISSION BACKSTOP
+    ///         figure: `StepLockGate.lock` refuses a reservation smaller than it, so no lock can be
+    ///         born over steps a batch could pay out but the metered lapse test cannot see.
+    ///
+    ///         With a streamer set it equals `potSteps()`, so the backstop never fires spuriously
+    ///         over parked sub-floor dust (closes run-32 L-01 `pns32l1`). With no streamer it is the
+    ///         RAW pot, as story 041's `rawPotSteps`, so the `pns30m1` backstop is kept for
+    ///         predecessor mode. Lapse is NOT decided from it. Returns 0 when not computable, exactly
+    ///         as `potSteps()`.
+    function batchPotSteps() external view returns (uint256) {
         (uint256 conv, uint256 tin, uint256 p0,, address dispatcher) = _stepPricing();
         if (conv == 0 || p0 == 0 || dispatcher == address(0)) return 0;
-        return _netUSD(_rawPotUSDCView(), conv, tin) / p0;
+        return _netUSD(_sizingPotUSDCView(), conv, tin) / p0;
     }
 
-    /// @notice Push any UNMETERED pot of one step or more into the `NudgeStreamerV2` discount-token
-    ///         stream (story 041, audit run 30 M-01 `pns30m1`, mitigation 1). Permissionless:
+    /// @notice Push any UNMETERED pot of at least `SWEEP_FLOOR_USDC` (1 USDC raw, story 042) into the
+    ///         `NudgeStreamerV2` discount-token stream (story 041, audit run 30 M-01 `pns30m1`, mitigation 1). Permissionless:
     ///         `StepLockGate.lock` calls it before reading the pot, and anyone may.
     /// @dev    Unmetered excess = `balance - pendingBuyUSDC - streamedPotUSDC` (after crediting
     ///         settles not yet counted). It is deposited with `collectNudge`, whose own settle pays
     ///         this contract first (credited through `totalStreamed`), and comes back to the pot
     ///         through the stream over the window, as metered USDC. NEVER reverts (guard (a)): it
     ///         skips with no streamer, no discount token, an unregistered stream, no excess, an
-    ///         unpriceable step (no PSM / NFT minter / `P0`) or an excess worth less than ONE step
-    ///         (`_netUSD(excess) < P0`, guard (b)). The one-step floor is fixed: there is no
-    ///         threshold variable, setter or event. A swept deposit below the streamer's
-    ///         `minRestart` is credited to the buffer WITHOUT restarting the window (story 040), so
-    ///         it releases at the current rate and simply extends the stream. Not pause-gated.
+    ///         unpriceable step (no PSM / NFT minter / `P0`) or a RAW excess below
+    ///         `SWEEP_FLOOR_USDC` (story 042: 1 USDC, guard (b); it replaced story 041's one-step
+    ///         floor). The floor is a hardcoded constant: there is no threshold variable, setter or
+    ///         event, and it ignores the PSM `tin`. Dust below it stays parked and never counts
+    ///         toward a batch while a streamer is set. The streamer's `minRestart(discountToken)`
+    ///         must be `<= SWEEP_FLOOR_USDC` so that every sweep restarts the window; a swept deposit
+    ///         below `minRestart` is credited to the buffer WITHOUT restarting it (story 040). Not
+    ///         pause-gated.
     function sweepUnmetered() external nonReentrant {
         _sweepUnmetered();
     }
@@ -998,9 +1042,12 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
     ///         every bonus balance. The discount is `discountPercent` plus the caller's
     ///         `quotedBoost`, clamped to `MAX_DISCOUNT_PERCENT`, so `paid >= 1` ALWAYS.
     ///
-    ///         Story 041 (audit run 30 M-01 `pns30m1`): any unmetered pot of one step or more is
-    ///         swept into the `NudgeStreamerV2` stream at entry, so the batch pays out of the
-    ///         metered pot (plus any sub-step remainder); the previews model this.
+    ///         Story 041 (audit run 30 M-01 `pns30m1`): any unmetered pot of at least 1 USDC
+    ///         (story 042's `SWEEP_FLOOR_USDC`) is swept into the `NudgeStreamerV2` stream at
+    ///         entry. Story 042 (audit run 32 M-01 `pns31f2`): with a streamer set the batch is
+    ///         sized from, and pays out of, the METERED pot only, so a same-transaction direct
+    ///         transfer of any size never completes a step; with no streamer the raw pot sizes it.
+    ///         The previews model both.
     ///
     ///         Story 036: when `lockGate` is set, the gate is asked first
     ///         (`authorize(msg.sender, potSteps)`). It may refuse the caller (its revert propagates
@@ -1083,7 +1130,7 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
         // the bonus snapshot, so accrued bonus streams are counted for this batch.
         //
         // ORDER IS LOAD-BEARING (h) — story 041 (audit run 30 M-01 `pns30m1`, guard (c)): sweep any
-        // unmetered pot of one step or more into the NudgeStreamerV2 stream FIRST, at entry: after
+        // unmetered pot of at least 1 USDC (story 042) into the NudgeStreamerV2 stream FIRST, at entry: after
         // input validation and the payment-path resolution, and BEFORE `_pullPayment` (step 8). If
         // the payment token is ever the discount token, a sweep after the pull would stream the
         // buyer's own money. The private helper is called (the external `sweepUnmetered` is
@@ -1248,7 +1295,7 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
     }
 
     /// @dev Story 038: the METERED whole steps a `batchMint` right now would hand the gate.
-    ///      `c.potUSDC` is the `_previewInputs` raw pot PLUS the un-flushed stream; the metered
+    ///      `c.potUSDC` is the `_previewInputs` sizing pot (story 042) PLUS the un-flushed stream; the metered
     ///      figure adds the not-yet-credited settles and the same un-flushed stream to
     ///      `streamedPotUSDC`, so it matches the in-batch credit exactly.
     function _lapseStepsView(BatchCtx memory c, uint256 conv, uint256 tin) private view returns (uint256) {
@@ -1284,7 +1331,7 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
         }
     }
 
-    /// @dev Story 041: the step-pricing reads shared by the previews, `rawPotSteps` and the sweep
+    /// @dev Story 041: the step-pricing reads shared by the previews, `batchPotSteps` and the sweep
     ///      floor. `conv == 0` when there is no discount token or PSM; `p0 == 0` and
     ///      `dispatcher == address(0)` when the NFT minter or dispatcher index is unset.
     function _stepPricing()
@@ -1303,12 +1350,26 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
         }
     }
 
+    /// @dev Story 042 (audit run 32 M-01 `pns31f2`, (B)): the pot a `batchMint` right now would size
+    ///      `free` from, shared by `_previewInputs` (so `previewBatch`/`previewBatchFor`/
+    ///      `previewBoost`) and `batchPotSteps`. The raw pot (plus un-flushed stream) minus what the
+    ///      entry sweep would move; with a streamer set, capped by the metered pot (plus the same
+    ///      un-flushed stream), exactly as `_prepareBatch` caps it after its sweep, flush and credit.
+    ///      With no streamer it is the raw pot (predecessor mode).
+    function _sizingPotUSDCView() private view returns (uint256 pot) {
+        pot = _rawPotUSDCView() - _sweepableExcess();
+        if (nudgeStreamer != address(0)) {
+            (uint256 metered, uint256 pending) = _meteredUSDCView();
+            if (metered + pending < pot) pot = metered + pending;
+        }
+    }
+
     /// @dev Story 041 — THE sweep predicate, shared by `_sweepUnmetered` and `_previewInputs` so
     ///      the quote and the batch cannot drift. Returns the unmetered excess the sweep WOULD move
     ///      right now, or 0 when it would skip: no streamer or discount token, unregistered stream
     ///      (`collectNudge` would revert `NotRegistered`), raw pot not above the metered pot, an
-    ///      unpriceable step, or an excess worth less than one step (the fixed one-step floor).
-    ///      Both sides exclude the un-flushed stream (it lands on both alike).
+    ///      unpriceable step, or a RAW excess below `SWEEP_FLOOR_USDC` (story 042: 1 USDC, replacing
+    ///      041's one-step floor). Both sides exclude the un-flushed stream (it lands on both alike).
     function _sweepableExcess() private view returns (uint256 excess) {
         address streamer = nudgeStreamer;
         IERC20 dt = discountToken;
@@ -1319,8 +1380,9 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
         (uint256 metered,) = _meteredUSDCView();
         if (pot <= metered) return 0;
         excess = pot - metered;
-        (uint256 conv, uint256 tin, uint256 p0,,) = _stepPricing();
-        if (conv == 0 || p0 == 0 || _netUSD(excess, conv, tin) < p0) return 0;
+        (uint256 conv,, uint256 p0,,) = _stepPricing();
+        // Story 042: the absolute, RAW 1 USDC floor (tin-independent) replaces 041's one-step floor.
+        if (conv == 0 || p0 == 0 || excess < SWEEP_FLOOR_USDC) return 0;
     }
 
     /// @dev Story 041: sweep the unmetered excess into the stream (see `sweepUnmetered`). Never
@@ -1411,6 +1473,12 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
 
         // The reserved USDC is NOT pot: two balances share one holding.
         c.potUSDC = dt.balanceOf(address(this)) - pendingBuyUSDC;
+        // Story 042 (audit run 32 M-01 `pns31f2`, (B)): size from the METERED pot when a streamer
+        // is set, so unswept (sub-floor) USDC of any size never counts toward a batch; the raw pot
+        // only in predecessor mode (`nudgeStreamer == address(0)`). The entry sweep, flush and
+        // credit have already brought `streamedPotUSDC` fully up to date here. No new local: this
+        // function sits at the legacy code generator's stack limit.
+        if (nudgeStreamer != address(0) && streamedPotUSDC < c.potUSDC) c.potUSDC = streamedPotUSDC;
         (, c.p0, c.growthBps,) = INFTMinterV2(address(c.nftMinter)).configs(c.dispatcherIndex);
         BatchParams memory q = _params(quotedBoost, false);
         uint256 conv = _psm.to18ConversionFactor();
@@ -1425,8 +1493,9 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
         // `msg.sender`: a helper contract calling on a holder's behalf is not recognised.
         //
         // Story 038 (audit run 29 H-01): the gate sees the METERED pot, `min(streamedPotUSDC,
-        // potUSDC)`, NOT the raw pot. The batch maths below still pay from the RAW `c.potUSDC`,
-        // so a direct transfer funds batches but can never lapse someone else's lock. The
+        // potUSDC)`, NOT the raw pot. Story 042: with a streamer set the batch maths below pay
+        // from that same metered figure; only with no streamer do they pay from the raw pot (and
+        // a direct transfer then funds batches but still can never lapse someone else's lock). The
         // `potSteps()` view and `previewBatchFor` report exactly this figure.
         IStepLockGate gate = lockGate;
         if (address(gate) != address(0)) {
@@ -1451,10 +1520,9 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
         (conv, tin, c.p0, c.growthBps, dispatcher) = _stepPricing();
         if (conv == 0) return (c, 0, 0, 0, false);
 
-        // Story 041: model the entry sweep. When `batchMint` would sweep (same predicate), the
-        // excess leaves for the stream and the pot it sees is the METERED figure, so the quote
-        // (free / total / boost) matches the outcome.
-        c.potUSDC = _rawPotUSDCView() - _sweepableExcess();
+        // Story 041/042: model the entry sweep and the metered batch sizing through the shared
+        // `_sizingPotUSDCView`, so the quote (free / total / boost / reserve) matches the outcome.
+        c.potUSDC = _sizingPotUSDCView();
 
         batchable = psm.gem() == address(discountToken) && address(mintDebtHook) != address(0);
         if (dispatcher == address(0)) batchable = false;

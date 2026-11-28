@@ -6,10 +6,11 @@ pragma solidity ^0.8.20;
 ///         (`lockGate` added in story 039; tests wire it with `setLockGate`). Tests prank
 ///         as this contract's address to call the gate's `onlyMinter` `authorize`.
 ///         Story 041: `sweepUnmetered` is a no-op that counts its calls (`sweepCalls`), and
-///         `rawPotSteps` returns a settable value (default 0, so the backstop is inert unless set).
+///         `batchPotSteps` (story 042; was `rawPotSteps`) returns a settable value (default 0, so the
+///         backstop is inert unless set).
 contract MockStepLockMinter {
     uint256 public potSteps;
-    uint256 public rawPotSteps;
+    uint256 public batchPotSteps;
     uint256 public sweepCalls;
     uint256 public maxFreePerBatch;
     uint256 public dispatcherIndex;
@@ -36,8 +37,8 @@ contract MockStepLockMinter {
         lockGate = gate;
     }
 
-    function setRawPotSteps(uint256 steps) external {
-        rawPotSteps = steps;
+    function setBatchPotSteps(uint256 steps) external {
+        batchPotSteps = steps;
     }
 
     function sweepUnmetered() external {

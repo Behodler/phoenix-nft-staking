@@ -314,6 +314,11 @@ contract NudgeStreamerV2 is INudgeStreamerV2, Ownable, ReentrancyGuard {
     /// @notice Set the restart minimum for `token` (native units). `onlyOwner`.
     ///         `0` restores restart-on-every-deposit. Changing it never affects
     ///         what a deposit credits, only whether it restarts the window.
+    ///         Story 042 (config coupling): for the discount token of a
+    ///         `BatchNFTMinterNudgeDiscountLockable`, `minRestart` MUST be `<=`
+    ///         that minter's `SWEEP_FLOOR_USDC` (1 USDC, `1e6`), so every sweep
+    ///         restarts the window. Above it, sweeps in `[floor, minRestart)`
+    ///         only extend the buffer at the old (possibly dust) rate.
     function setMinRestart(address token, uint256 amount) external override onlyOwner {
         minRestart[token] = amount;
         emit MinRestartSet(token, amount);

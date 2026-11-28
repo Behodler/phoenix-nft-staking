@@ -1117,18 +1117,22 @@ and frozen and is not modified. Everything in §9 applies unchanged except as li
    lock-unaware, so existing off-chain consumers are unaffected; a lock-aware UI uses
    `previewBatchFor`. Because the lock cap never moves the overflow, `previewBoost().boost` is
    still the `quotedBoost` to pass for a holder (its `reservedUSDC` is the unlocked figure).
-6. **`sweepUnmetered()` and `rawPotSteps()`** (story 041, audit run 30 M-01 `pns30m1`; both on
-   `IStepLockMinter`). `sweepUnmetered()` (permissionless, `nonReentrant`, never reverts) moves any
-   unmetered pot of one step or more into the `NudgeStreamerV2` stream; `batchMint` runs the same
-   private helper first, after input validation and the payment-path resolution and before the
-   flush and the pull (load-bearing ordering **(h)**). The previews model it with the same
-   predicate. `rawPotSteps()` is `potSteps()` without the metered `min`, over the unswept pot: the
+6. **`sweepUnmetered()` and `batchPotSteps()`** (story 041, audit run 30 M-01 `pns30m1`; both on
+   `IStepLockMinter`; story 042 renamed `rawPotSteps()` to `batchPotSteps()`). `sweepUnmetered()`
+   (permissionless, `nonReentrant`, never reverts) moves any unmetered pot of at least
+   `SWEEP_FLOOR_USDC` (1 USDC raw, story 042) into the `NudgeStreamerV2` stream; `batchMint` runs
+   the same private helper first, after input validation and the payment-path resolution and
+   before the flush and the pull (load-bearing ordering **(h)**). The previews model it with the
+   same predicate. `batchPotSteps()` is the whole steps the next batch would size from (§10.6): the
    gate's admission backstop. See §11.1.
+7. **Batches size from the metered pot** (story 042, audit run 32 M-01 `pns31f2`). See §10.6.
 
 ### 10.2 Holder-batch reservation (decision D3)
 
-`authorize`, `potSteps()` and the previews all pass the **metered** figure (story 038); the batch
-itself (free count, reserve, payouts) is computed from the **raw** pot. A lock is live only while
+`authorize`, `potSteps()` and the previews all pass the **metered** figure (story 038). Since story
+042, with a streamer set, the batch itself (free count, reserve, payouts) is computed from that
+same **metered** pot too; only with no streamer is it the **raw** pot (§10.6). The table below
+reads "pot" as the batch-sizing pot. A lock is live only while
 the metered `potSteps <= reserved`, so in a live-lock batch fed only by the streamer the cap almost
 never cuts whole steps; it matters for the fractional remainder. When direct transfers have pushed
 the raw pot past the reservation, the holder's batch takes `reserved` free NFTs out of it and the
@@ -1165,11 +1169,54 @@ directly.
 Runtime size under phStaging2's build profile (solc 0.8.20, optimizer on, 10,000 runs, via_ir):
 20,617 bytes at story 036, 21,743 bytes after story 038's metered pot, and **22,842 bytes after
 story 041's sweep (`sweepUnmetered`, the shared sweep predicate, the sweep-modelling previews and the
-`rawPotSteps` view)**, against the EIP-170 limit of 24,576 (1,734 bytes of margin; the predecessor
+`rawPotSteps` view)**, and **23,047 bytes after story 042** (`SWEEP_FLOOR_USDC`, metered batch
+sizing, `_sizingPotUSDCView`, `batchPotSteps` replacing `rawPotSteps`, unmetered-first rescue),
+against the EIP-170 limit of 24,576 (1,529 bytes of margin; the predecessor
 measures 19,258 with the same command). `NudgeStreamerV2` measured 3,291 bytes at story 038 (V1:
 3,211) and 4,523 bytes after story 040's restart minimum and rescues. `StepLockGate` measures 8,600
 bytes. Measured with `forge build --sizes --optimize --optimizer-runs 10000 --via-ir`. This repo's
 own `foundry.toml` stays on legacy codegen with the optimizer off.
+
+### 10.6 Batch sizing: the metered pot (story 042)
+
+Audit run 32 M-01 `pns31f2` (carryover M-02 `da921118de14`, fix-pending `pns30m1`): story 041's
+sweep floor was one step, and `_prepareBatch` sized `free` from the raw pot. When a metered
+sub-step remainder `m` sat in the pot, an attacker donated `d = liveStep - m` (less than a step, so
+unswept) and called `batchMint` in the same transaction: the donation completed a step and the
+batch took the whole bonus basket. Story 042 is the full fix (owner rulings 2026-11-28):
+
+- **(A) 1 USDC raw sweep floor.** `SWEEP_FLOOR_USDC = 1e6` (hardcoded, no setter). An unmetered
+  excess of `1e6` raw USDC or more is swept; anything below it is left in place. The comparison is
+  on the RAW amount, independent of the PSM `tin`, and lines up with the deployment's
+  `NudgeStreamerV2.setMinRestart(USDC, 1e6)`, so every sweep restarts the stream window.
+  **Config coupling:** `minRestart(USDC)` must be `<= SWEEP_FLOOR_USDC`; above it, sweeps in
+  `[1e6, minRestart)` would only extend the buffer at the old (possibly dust) rate.
+- **(B) Metered sizing.** With `nudgeStreamer` set, `_prepareBatch` sizes `c.potUSDC` from
+  `min(streamedPotUSDC, raw)` after the entry sweep, flush and credit, so an unswept donation of
+  any size never counts toward a batch in its own transaction. The previews, `potSteps()` and
+  `batchPotSteps()` share one figure (`_sizingPotUSDCView`), so preview == outcome.
+- **Fallback.** With `nudgeStreamer == address(0)` (predecessor mode) the raw pot sizes batches,
+  exactly as before. With a streamer set but the discount-token stream unregistered, nothing is
+  batchable (fail-closed: `NoDiscountAvailable`) until the owner registers it; the parked USDC is
+  then swept and metered back. phStaging2 must never batch between `setNudgeStreamer` and
+  `registerStream`.
+- **Backstop.** `batchPotSteps()` replaces `rawPotSteps()`. With a streamer set it equals
+  `potSteps()`, so parked sub-floor dust never trips the lock-admission backstop (closes run-32
+  L-01 `pns32l1`); with no streamer it is the raw pot, keeping the `pns30m1` backstop.
+- **Exact debit.** With a streamer set, `reservedUSDC <= c.potUSDC <= streamedPotUSDC`, so a
+  batch debits the metered pot exactly and never touches parked dust (`raw - metered <
+  SWEEP_FLOOR_USDC` after every batch and sweep). `rescueERC20` on the discount token spends the
+  UNMETERED part first (`_debitStreamed(amount > U ? amount - U : 0)`, `U = unreserved -
+  metered`), so dust can be rescued without eating metered value or resetting lapse progress.
+- **Accepted:** dust transfers can force an extra sweep / `collectNudge` per action (gas grief,
+  owner ruling 2026-11-28). No-streamer mode keeps raw semantics, so never hold a bonus basket
+  with `nudgeStreamer == 0`.
+
+Pinned by `test/StepLockGateSweepFloorRegression.t.sol` (the run-32 PoC with its exploit
+assertions flipped, the sub-$1 residual, liveness, preview == outcome, fallback, L-01, exact debit,
+`minRestart` coupling, unmetered-first rescue) and the invariant suite's
+`invariant_FreeNeverExceedsMeteredSteps`, `invariant_DonationNeverCompletesStep` and
+`invariant_RawMinusMeteredBelowSweepFloor`.
 
 ## 11. StepLockGate (story 037)
 
@@ -1209,40 +1256,47 @@ transaction, lapse a live lock and mint every step the holder had reserved. Now:
   payment pull, so a payment token equal to the discount token is never streamed) and at the start
   of every `lock()`, and anyone may call it. A larger unmetered pot therefore makes the next lock
   lapse **sooner**, instead of freezing under it.
-  - **Fixed one-step floor.** Excess worth less than one step (`netUSD(excess) < P0`, net of the
-    PSM `tin`) is left in place; it cannot support a lock on its own. The floor is not
-    owner-configurable. A swept deposit below the streamer's `minRestart` (story 040) is credited
-    without restarting the window and simply extends the stream.
+  - **1 USDC raw floor** (story 042; story 041's floor was one step, `netUSD(excess) < P0`).
+    Unmetered excess below `SWEEP_FLOOR_USDC = 1e6` raw is left in place, whatever the PSM `tin`.
+    With a streamer set it never counts toward a batch (§10.6), so it cannot complete a step or
+    support a lock. The floor is not owner-configurable. A swept deposit below the streamer's
+    `minRestart` (story 040) is credited without restarting the window, which is why
+    `minRestart(USDC)` must be `<= SWEEP_FLOOR_USDC`.
   - **Skip, never revert.** No streamer, no discount token, an unregistered stream, no excess, or an
     unpriceable step: the sweep is a no-op, so it can never brick `batchMint` or `lock()`.
   - **Previews model the sweep.** `previewBatch`, `previewBoost` and `previewBatchFor` use the
-    metered pot whenever the sweep would fire (the same predicate), so quotes match outcomes.
+    same batch-sizing pot as `batchMint` (story 042: metered with a streamer set), so quotes match
+    outcomes.
   - **Mistaken transfers** are swept on the next batch or lock and refunded from the streamer with
     `NudgeStreamerV2.rescueFromStream` (story 040), **never to the owner**. The minter's
     `rescueERC20` is no longer the remedy for a lock taken over an unmetered pot: after a sweep
-    there is no unmetered pot. A `rescueFromStream` while a lock is live shrinks the buffer the
+    there is no unmetered pot of 1 USDC or more. Story 042: `rescueERC20` spends unmetered USDC
+    first, so rescuing parked dust leaves the metered pot (and lapse progress) untouched. A `rescueFromStream` while a lock is live shrinks the buffer the
     lapse depends on and so extends that lock; prefer `clearLock()` first.
   - `setDiscountToken` with the **current** token is a no-op (it used to zero `streamedPotUSDC`,
     so the next sweep re-streamed the whole pot and delayed the subsidy by a window).
-- **Raw-pot admission backstop** (story 041, mitigation 2). After the sweep, `lock()` also refuses
-  a reservation below the minter's **raw** whole steps: `rawPotSteps() > reserved` reverts
-  `StepLock__WouldBeLapsed(raw, reserved)`, before the existing metered check. `rawPotSteps()` is
-  `potSteps()` without the metered `min`, over the unswept pot (unreserved balance plus the
-  un-flushed stream). With the sweep in place it almost never fires; it holds when the sweep is
-  skipped (no streamer, an unregistered stream, or a sub-step remainder that floor rounding lifts
-  over a step boundary). It applies to extensions too. Lapse (`authorize`) is unchanged and stays
+- **Batch-sizing admission backstop** (story 041, mitigation 2; story 042 `batchPotSteps`). After
+  the sweep, `lock()` also refuses a reservation below the whole steps the next batch would size
+  from: `batchPotSteps() > reserved` reverts `StepLock__WouldBeLapsed(steps, reserved)`, before the
+  existing metered check. Story 041's `rawPotSteps()` measured the raw, unswept pot, so parked
+  sub-step dust that floor rounding lifted over a step boundary made it fire spuriously (run-32
+  L-01 `pns32l1`). Story 042: with a streamer set batches size from the metered pot, so
+  `batchPotSteps() == potSteps()` and it never fires spuriously; with no streamer it is the raw
+  pot (unreserved balance plus the un-flushed stream), so it still stops a lock being born over
+  unmetered steps a batch could pay out. It applies to extensions too. Lapse (`authorize`) is unchanged and stays
   metered, so H-01 stays closed: forcing a lapse within time `t` costs roughly
   `(reserved + 1) * stepUSDC * duration / t` (10-day window, 1-step lock, $10.50 a step: ~$5,000
   for a 1-hour lapse), and that money goes to the public through the stream buffer, not back to the
   searcher. Pinned by `test/StepLockGateSweepRegression.t.sol` (the run-30 PoC with its exploit
-  assertions flipped, the cost bound, the guards, and the backstop alone reproducing the finding's
-  `WouldBeLapsed(19, 1)` / `WouldBeLapsed(20, 1)` validator results).
+  assertions flipped, the cost bound and the guards; story 042 amended its backstop-alone section:
+  with a streamer set a bypassed sweep now fails closed).
 - With the minter's `nudgeStreamer` unset the metered pot only shrinks, so a live lock cannot
-  lapse naturally; `clearLock()` is the exit. The sweep is skipped then, and the raw-pot backstop
-  stops a new lock being born over unmetered steps.
+  lapse naturally; `clearLock()` is the exit. The sweep is skipped then, batches size from the raw
+  pot, and the `batchPotSteps()` backstop (raw in that mode) stops a new lock being born over
+  unmetered steps.
 
 `lock()` calls `minter.sweepUnmetered()`, then reads the minter's `potSteps()` view (which includes
-the un-flushed stream) and `rawPotSteps()` for the backstop; `authorize` uses the post-flush figure
+the un-flushed stream) and `batchPotSteps()` for the backstop; `authorize` uses the post-flush figure
 the minter passes. §10 pins the two equal. The reentrancy chain on `lock()` is gate guard → minter
 guard → streamer guard; nothing calls back into the gate.
 
@@ -1361,20 +1415,22 @@ whoever triggers the settle.
 - `streamedPotUSDC` is the metered pot. `_creditStreamed()` runs in `batchMint` right after the
   flush: `streamedPotUSDC += totalStreamed(this, discountToken) - checkpoint`, then re-checkpoints.
   `rescueERC20` on the discount token credits too, before its debit.
-- Debits saturate and spend the metered pot first: after a batch by `reservedUSDC`, on a
-  discount-token rescue by `amount`. `buyAndBurn` moves only the reserve and leaves it unchanged.
+- Debits saturate: after a batch by `reservedUSDC` (story 042: exact with a streamer set, since the
+  batch is sized from the metered pot; it can only saturate in no-streamer mode), and on a
+  discount-token rescue by the part of `amount` above the unmetered pot (story 042: unmetered USDC
+  is rescued first; it was metered first). `buyAndBurn` moves only the reserve and leaves it unchanged.
   `streamedPotUSDC <= availablePotUSDC()` always holds
   (`invariant_StreamedPotNeverExceedsPot`), and the lapse read takes `min()` with the pot anyway.
 - `setDiscountToken` resets `streamedPotUSDC` to 0 and re-checkpoints to the new token. With the
   current token it is a no-op (story 041, guard (e)).
-- **The sweep (story 041, `pns30m1`).** Unmetered pot `balance - pendingBuyUSDC - metered` of one
-  step or more is deposited into this streamer with `collectNudge(minter, discountToken, excess)`
+- **The sweep (story 041, `pns30m1`).** Unmetered pot `balance - pendingBuyUSDC - metered` of at
+  least `SWEEP_FLOOR_USDC` (story 042: 1 USDC raw; was one step) is deposited into this streamer with `collectNudge(minter, discountToken, excess)`
   by `sweepUnmetered()` (at `batchMint` entry, at the start of `StepLockGate.lock`, or by anyone).
   `collectNudge`'s own settle pays the minter first and advances `totalStreamed`, which the minter
   credits before and after the deposit, so nothing is double-counted. The sweep reads the new
   `streams(minter, token)` getter (story 040) to skip an unregistered stream rather than revert.
-  Afterwards raw and metered pots differ by less than one step
-  (`invariant_RawMinusMeteredBelowOneStep`). Mistakenly transferred USDC is refunded from the
+  Afterwards raw and metered pots differ by less than `SWEEP_FLOOR_USDC`, and batches never spend
+  the difference (`invariant_RawMinusMeteredBelowSweepFloor`, story 042). Mistakenly transferred USDC is refunded from the
   stream buffer with `rescueFromStream` (never to the owner), not from the minter.
 - `setNudgeStreamer` credits whatever the old streamer settled, then checkpoints the new
   streamer's current `totalStreamed` **without crediting that jump** (that jump, and any old-streamer

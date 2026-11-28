@@ -487,7 +487,8 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
         _lock(holder, 1, 3);
         _fundPot(20 * P0_USDC); // raw pot 20 steps, metered 0
         assertEq(batch.potSteps(), 0, "direct mint is not metered");
-        assertEq(batch.rawPotSteps(), 20, "the raw backstop figure sees it");
+        assertEq(batch.availablePotUSDC(), 20 * P0_USDC, "raw pot 20 steps");
+        assertEq(batch.batchPotSteps(), 0, "story 042: the sizing figure models the sweep: nothing batchable");
         (address h,, bool live) = _lockState();
         assertEq(h, holder);
         assertTrue(live, "raw pot >> reserved, lock still live");
@@ -591,14 +592,15 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
         _streamPot(2 * P0_USDC); // 2 metered steps
         _fundPot(10 * P0_USDC); // + 10 unmetered steps
         assertEq(batch.potSteps(), 2);
-        assertEq(batch.rawPotSteps(), 12, "raw backstop figure before any sweep");
+        assertEq(batch.availablePotUSDC() / P0_USDC, 10, "10 unmetered steps on the minter");
+        assertEq(batch.batchPotSteps(), 2, "story 042: the sizing figure models the sweep: metered only");
 
         // Below the metered figure a lock is still born lapsed (the sweep in the reverted call is
         // rolled back with it).
         vm.prank(holder);
         vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__WouldBeLapsed.selector, 2, 1));
         gate.lock(1, 1);
-        assertEq(batch.rawPotSteps(), 12, "reverted lock swept nothing");
+        assertEq(batch.availablePotUSDC() / P0_USDC, 10, "reverted lock swept nothing");
 
         // A 3-step lock: the sweep moves the 10 unmetered steps into the stream, raw == metered == 2.
         _lock(holder, 1, 3);
@@ -606,7 +608,7 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
         assertEq(h, holder);
         assertEq(reserved, 3);
         assertTrue(live, "lockInfo agrees: live");
-        assertEq(batch.rawPotSteps(), 2, "nothing unmetered left");
+        assertEq(batch.batchPotSteps(), 2, "nothing unmetered left");
         (, uint256 buffer,,) = streamer.streams(address(batch), address(usdc));
         assertEq(buffer, 10 * P0_USDC, "the 10 funded steps are in the stream buffer");
 
@@ -651,7 +653,7 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
         uint256 rawSteps =
             (usdc.balanceOf(address(batch)) + streamer.pendingStream(address(batch), address(usdc))) / P0_USDC;
         assertEq(rawSteps, viewSteps + 5, "the donation is pot but not metered");
-        assertEq(batch.rawPotSteps(), rawSteps, "rawPotSteps() is that raw figure");
+        assertEq(batch.batchPotSteps(), viewSteps, "story 042: batchPotSteps() is the metered sizing figure");
         assertTrue(_previewFor(other).lockedOut, "previewBatchFor: other locked out");
         Preview memory ph = _previewFor(holder);
         assertFalse(ph.lockedOut);
