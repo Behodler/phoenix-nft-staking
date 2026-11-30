@@ -102,7 +102,7 @@ contract StepLockGateH01RegressionTest is StepLockGateIntegrationFixture {
         usds.mint(address(attacker), CALLER_USDS);
         usdc.mint(address(attacker), 10 * R * P0_REAL_USDC);
 
-        // Holder locks R steps at an empty pot: burns R protocol NFTs ($109.60).
+        // Holder locks R steps at an empty pot: transfers R protocol NFTs ($109.60; story 043: 1 burned, R - 1 escrowed).
         _lock(holder, LOCK_INDEX, R);
 
         // Pot + bonus streams arrive through the real streamer: 2R steps over 10 days
@@ -136,7 +136,7 @@ contract StepLockGateH01RegressionTest is StepLockGateIntegrationFixture {
 
     function _holderClaimsR() internal {
         vm.expectEmit(address(gate));
-        emit LockClaimed(holder, R, R);
+        emit LockClaimed(holder, R, R, R, R - R);
         (, uint256 free, uint256 paid) = _batchAs(holder);
         assertEq(free, R, "holder claims all R reserved steps");
         assertEq(nft.balanceOf(recipient, IDX), free + paid);
@@ -154,7 +154,7 @@ contract StepLockGateH01RegressionTest is StepLockGateIntegrationFixture {
     function test_H01_donationCannotForceLapse_atKEqualsR() public {
         _warpToHolderClaimBlock();
         _assertLockIntact();
-        assertEq(nft.balanceOf(holder, LOCK_INDEX), 10 - R, "holder burned R protocol NFTs");
+        assertEq(nft.balanceOf(holder, LOCK_INDEX), 10 - R, "holder transferred R protocol NFTs to the gate");
 
         Preview memory holderQuote = _previewFor(holder);
         assertEq(holderQuote.free, R, "holder's quote: all R reserved steps free");
@@ -251,7 +251,7 @@ contract StepLockGateH01RegressionTest is StepLockGateIntegrationFixture {
         (, uint256 buffer0,,) = streamer.streams(address(batch), address(usdc));
         uint256 pending0 = streamer.pendingStream(address(batch), address(usdc)); // settled first
         vm.expectEmit(address(gate));
-        emit LockClaimed(holder, R, K_EARLY);
+        emit LockClaimed(holder, R, K_EARLY, K_EARLY, R - K_EARLY);
         (, uint256 free,) = _batchAs(holder);
         assertEq(free, K_EARLY, "holder's batch: the metered k steps, no donated USDC");
         (, uint256 buffer1,,) = streamer.streams(address(batch), address(usdc));

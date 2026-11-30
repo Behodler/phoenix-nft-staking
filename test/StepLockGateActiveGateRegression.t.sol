@@ -19,13 +19,14 @@ pragma solidity ^0.8.20;
 // =============================================================================
 
 import {INFTMinterV2} from "yield-claim-nft/interfaces/INFTMinterV2.sol";
+import {IERC1155} from "@openzeppelin/contracts/token/ERC1155/IERC1155.sol";
 import {StepLockGate} from "../src/StepLockGate.sol";
 import {IStepLockMinter} from "../src/interfaces/IStepLockMinter.sol";
 import {StepLockGateIntegrationFixture} from "./StepLockGateIntegration.t.sol";
 
 /// @title M-01 regression: a gate the minter does not consult can no longer burn NFTs
 contract StepLockGateActiveGateRegressionTest is StepLockGateIntegrationFixture {
-    event Locked(address indexed holder, uint256 indexed index, uint256 steps, uint256 reserved, uint256 potSteps);
+    event Locked(address indexed holder, uint256[] ids, uint256[] amounts, uint256 reserved, uint256 potSteps);
 
     uint256 internal constant R = 3; // steps the holder tries to reserve (3 index-1 NFTs)
     uint256 internal constant LOCK_INDEX = 1;
@@ -49,8 +50,15 @@ contract StepLockGateActiveGateRegressionTest is StepLockGateIntegrationFixture 
         accepted[0] = 1;
         accepted[1] = 2;
         accepted[2] = 3;
-        gate2 =
-            new StepLockGate(owner, IStepLockMinter(address(batch)), INFTMinterV2(address(burnable)), accepted, 10, 10);
+        gate2 = new StepLockGate(
+            owner,
+            IStepLockMinter(address(batch)),
+            INFTMinterV2(address(burnable)),
+            IERC1155(address(nft)),
+            accepted,
+            10,
+            10
+        );
         burnable.setAuthorizedBurner(address(gate2), true);
     }
 
@@ -77,7 +85,7 @@ contract StepLockGateActiveGateRegressionTest is StepLockGateIntegrationFixture 
 
         vm.prank(holder);
         vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__NotActiveGate.selector, address(0)));
-        gate.lock(LOCK_INDEX, R);
+        nft.safeTransferFrom(holder, address(gate), LOCK_INDEX, R, "");
 
         assertEq(nft.balanceOf(holder, LOCK_INDEX), 10, "nothing burned");
         _assertNoLock(gate, "lockInfo shows no holder");
@@ -101,7 +109,7 @@ contract StepLockGateActiveGateRegressionTest is StepLockGateIntegrationFixture 
         // A stale UI / cached address locks on the OLD gate: refused.
         vm.prank(holder);
         vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__NotActiveGate.selector, address(gate2)));
-        gate.lock(LOCK_INDEX, R);
+        nft.safeTransferFrom(holder, address(gate), LOCK_INDEX, R, "");
 
         assertEq(nft.balanceOf(holder, LOCK_INDEX), 10, "nothing burned");
         _assertNoLock(gate, "old gate records no lock");
@@ -109,8 +117,8 @@ contract StepLockGateActiveGateRegressionTest is StepLockGateIntegrationFixture 
 
         // The active gate still works.
         vm.prank(holder);
-        gate2.lock(LOCK_INDEX, R);
-        assertEq(nft.balanceOf(holder, LOCK_INDEX), 10 - R, "active gate burns R");
+        nft.safeTransferFrom(holder, address(gate2), LOCK_INDEX, R, "");
+        assertEq(nft.balanceOf(holder, LOCK_INDEX), 10 - R, "active gate takes R (1 burned, R - 1 escrowed)");
         (address h2, uint256 reserved2, bool live2) = gate2.lockInfo();
         assertEq(h2, holder);
         assertEq(reserved2, R);
@@ -125,10 +133,14 @@ contract StepLockGateActiveGateRegressionTest is StepLockGateIntegrationFixture 
         _streamPartial(2);
         assertEq(batch.potSteps(), 2, "pot = 2 whole steps at lock time");
         vm.expectEmit(address(gate));
-        emit Locked(holder, LOCK_INDEX, R, R, 2);
+        emit Locked(holder, _one(LOCK_INDEX), _one(R), R, 2);
         vm.prank(holder);
-        gate.lock(LOCK_INDEX, R);
-        assertEq(nft.balanceOf(holder, LOCK_INDEX), 10 - R, "lock() burned R protocol NFTs");
+        nft.safeTransferFrom(holder, address(gate), LOCK_INDEX, R, "");
+        assertEq(
+            nft.balanceOf(holder, LOCK_INDEX),
+            10 - R,
+            "the lock took R protocol NFTs (story 043: 1 burned, R - 1 escrowed)"
+        );
 
         vm.warp(block.timestamp + 1 days);
         assertEq(batch.potSteps(), R, "pot reached exactly the reserved R steps");
@@ -140,6 +152,7 @@ contract StepLockGateActiveGateRegressionTest is StepLockGateIntegrationFixture 
         (, uint256 free,) = _batchAs(holder);
         assertEq(free, R, "with the gate wired, the holder claims all R reserved steps");
         _assertNoLock(gate, "claim ended the lock");
+        assertEq(_burnedOf(LOCK_INDEX), R, "story 043: a full claim burns all R");
     }
 
     // ---------------------------------------------------------------------
@@ -154,7 +167,7 @@ contract StepLockGateActiveGateRegressionTest is StepLockGateIntegrationFixture 
         _streamPartial(2);
         vm.prank(holder);
         vm.expectRevert(StepLockGate.StepLock__NotEnabled.selector);
-        gate.lock(LOCK_INDEX, R);
+        nft.safeTransferFrom(holder, address(gate), LOCK_INDEX, R, "");
         assertEq(nft.balanceOf(holder, LOCK_INDEX), 10, "nothing burned");
     }
 
@@ -171,7 +184,7 @@ contract StepLockGateActiveGateRegressionTest is StepLockGateIntegrationFixture 
 
         vm.prank(holder);
         vm.expectRevert(StepLockGate.StepLock__NotEnabled.selector);
-        gate2.lock(LOCK_INDEX, R);
+        nft.safeTransferFrom(holder, address(gate2), LOCK_INDEX, R, "");
         assertEq(nft.balanceOf(holder, LOCK_INDEX), 10, "nothing burned");
     }
 }
