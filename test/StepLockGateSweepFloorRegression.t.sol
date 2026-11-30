@@ -266,7 +266,7 @@ contract StepLockGateSweepFloorRegressionTest is StepLockGateIntegrationFixture 
         assertEq(batch.batchPotSteps(), 5, "no streamer: raw sizing");
         vm.prank(holder);
         vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__WouldBeLapsed.selector, 5, 1));
-        gate.lock(1, 1);
+        nft.safeTransferFrom(holder, address(gate), 1, 1, "");
         (, uint256 free,) = _batchAs(other);
         assertEq(free, 5, "the direct pot batches from raw");
     }

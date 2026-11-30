@@ -81,7 +81,7 @@ contract StepLockGateSweepRegressionTest is StepLockGateIntegrationFixture {
         assertFalse(live, "lapsed");
         uint256 steps = batch.potSteps();
         vm.expectEmit(address(gate));
-        emit LockLapsed(holder, reserved, steps);
+        emit LockLapsed(holder, reserved, steps, reserved - 1);
         (, free,) = _batchAs(who);
     }
 
@@ -148,7 +148,7 @@ contract StepLockGateSweepRegressionTest is StepLockGateIntegrationFixture {
 
         vm.prank(holder);
         vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__WouldBeLapsed.selector, metered, 1));
-        gate.lock(1, 1);
+        nft.safeTransferFrom(holder, address(gate), 1, 1, "");
 
         (, free,) = _batchAs(other);
         assertEq(free, CAP, "public batch proceeds");
@@ -179,7 +179,7 @@ contract StepLockGateSweepRegressionTest is StepLockGateIntegrationFixture {
         assertEq(_streamBuffer(), buffer0, "nothing unmetered was left to sweep");
         vm.prank(holder);
         vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__WouldBeLapsed.selector, 20, 1));
-        gate.lock(1, 1);
+        nft.safeTransferFrom(holder, address(gate), 1, 1, "");
     }
 
     // =====================================================================
@@ -223,7 +223,7 @@ contract StepLockGateSweepRegressionTest is StepLockGateIntegrationFixture {
 
         vm.prank(holder);
         vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__WouldBeLapsed.selector, 20, 1));
-        gate.lock(1, 1);
+        nft.safeTransferFrom(holder, address(gate), 1, 1, "");
     }
 
     function test_M01_BackstopAlone_controlStillPasses() public {
@@ -504,7 +504,7 @@ contract StepLockGateSweepRegressionTest is StepLockGateIntegrationFixture {
         assertEq(batch.potSteps(), 0);
         vm.prank(holder);
         vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__WouldBeLapsed.selector, 5, 1));
-        gate.lock(1, 1);
+        nft.safeTransferFrom(holder, address(gate), 1, 1, "");
     }
 
     /// @dev Story 042 flip: with an unregistered stream batches size from the (zero) metered pot,
@@ -537,7 +537,7 @@ contract StepLockGateSweepRegressionTest is StepLockGateIntegrationFixture {
         assertEq(batch.batchPotSteps(), 2, "raw sizing: 2.1 steps floors to 2");
         vm.prank(holder);
         vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__WouldBeLapsed.selector, 2, 1));
-        gate.lock(1, 1);
+        nft.safeTransferFrom(holder, address(gate), 1, 1, "");
         assertEq(batch.availablePotUSDC(), 21e6, "no streamer: not swept");
     }
 }

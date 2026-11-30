@@ -17,6 +17,22 @@ contract MockERC1155 is IERC1155 {
     mapping(uint256 => mapping(address => uint256)) private _balances;
     mapping(address => mapping(address => bool)) private _operatorApprovals;
 
+    /// @notice Story 043 (additive, default off): when set, a reverting receiver hook's revert data
+    ///         is bubbled verbatim instead of being wrapped into "MockERC1155: receiver reverted".
+    bool public bubbleReceiverReverts;
+
+    function setBubbleReceiverReverts(bool on) external {
+        bubbleReceiverReverts = on;
+    }
+
+    function _bubble(bytes memory reason) private view {
+        if (bubbleReceiverReverts) {
+            assembly {
+                revert(add(reason, 32), mload(reason))
+            }
+        }
+    }
+
     // ---- ERC165 ----
 
     function supportsInterface(bytes4 interfaceId) public pure override returns (bool) {
@@ -126,7 +142,8 @@ contract MockERC1155 is IERC1155 {
         if (to.code.length > 0) {
             try IERC1155Receiver(to).onERC1155Received(operator, from, id, amount, data) returns (bytes4 response) {
                 require(response == IERC1155Receiver.onERC1155Received.selector, "MockERC1155: receiver rejected");
-            } catch {
+            } catch (bytes memory reason) {
+                _bubble(reason);
                 revert("MockERC1155: receiver reverted");
             }
         }
@@ -145,7 +162,8 @@ contract MockERC1155 is IERC1155 {
                 bytes4 response
             ) {
                 require(response == IERC1155Receiver.onERC1155BatchReceived.selector, "MockERC1155: receiver rejected");
-            } catch {
+            } catch (bytes memory reason) {
+                _bubble(reason);
                 revert("MockERC1155: receiver reverted");
             }
         }

@@ -5,6 +5,7 @@ import {Vm} from "forge-std/Vm.sol";
 import {ITokenMinterV2} from "yield-claim-nft/interfaces/ITokenMinterV2.sol";
 import {INFTMinterV2} from "yield-claim-nft/interfaces/INFTMinterV2.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {IERC1155} from "@openzeppelin/contracts/token/ERC1155/IERC1155.sol";
 
 import {BatchNFTMinterNudgeDiscountLockable} from "../src/BatchNFTMinterNudgeDiscountLockable.sol";
 import {NudgeStreamerV2} from "../src/NudgeStreamerV2.sol";
@@ -23,8 +24,8 @@ import {MockNFTMinterV2Burnable} from "./mocks/MockNFTMinterV2Burnable.sol";
 /// reverting holder batches, re-lock after lapse, view/in-batch `potSteps` agreement, bonus streams
 /// and `previewBatchFor`.
 abstract contract StepLockGateIntegrationFixture is NudgeDiscountLockableFixture {
-    event LockClaimed(address indexed holder, uint256 reserved, uint256 potSteps);
-    event LockLapsed(address indexed holder, uint256 reserved, uint256 potSteps);
+    event LockClaimed(address indexed holder, uint256 reserved, uint256 potSteps, uint256 k, uint256 refunded);
+    event LockLapsed(address indexed holder, uint256 reserved, uint256 potSteps, uint256 forfeited);
     event TempDiscountApplied(uint256 overflowFree, uint8 boost, uint8 effectivePercent);
 
     uint256 internal constant P0_USDC = P0 / CONV; // 10 USDC per step
@@ -62,8 +63,10 @@ abstract contract StepLockGateIntegrationFixture is NudgeDiscountLockableFixture
         accepted[1] = 2;
         accepted[2] = 3;
         gate =
-            new StepLockGate(owner, IStepLockMinter(address(batch)), INFTMinterV2(address(burnable)), accepted, 10, 10);
+            new StepLockGate(owner, IStepLockMinter(address(batch)), INFTMinterV2(address(burnable)), IERC1155(address(nft)), accepted, 10, 10);
         burnable.setAuthorizedBurner(address(gate), true);
+        // Story 043: a lock is a transfer; bubble the gate's own revert reasons through the mock.
+        nft.setBubbleReceiverReverts(true);
 
         vm.startPrank(owner);
         batch.setTokenMinter(ITokenMinterV2(address(burnable)));
@@ -137,9 +140,28 @@ abstract contract StepLockGateIntegrationFixture is NudgeDiscountLockableFixture
         vm.warp(block.timestamp + 2 * USDC_DURATION);
     }
 
+    /// @dev Story 043: lock / extend by transferring `steps` NFTs of `index` to the gate.
     function _lock(address who, uint256 index, uint256 steps) internal {
         vm.prank(who);
-        gate.lock(index, steps);
+        nft.safeTransferFrom(who, address(gate), index, steps, "");
+    }
+
+    function _one(uint256 x) internal pure returns (uint256[] memory a) {
+        a = new uint256[](1);
+        a[0] = x;
+    }
+
+    /// @dev Protocol NFTs of `id` burned so far: minted (10 each to `holder` and `other`) minus
+    ///      what is still held by them and the gate.
+    function _burnedOf(uint256 id) internal view returns (uint256) {
+        return 20 - nft.balanceOf(holder, id) - nft.balanceOf(other, id) - nft.balanceOf(address(gate), id);
+    }
+
+    function _assertGateAccounting(string memory label) internal view {
+        for (uint256 id = 1; id <= 3; ++id) {
+            (uint256 bal, uint256 acc) = gate.accounting(id);
+            assertEq(bal, acc, label);
+        }
     }
 
     function _lockState() internal view returns (address h, uint256 reserved, bool live) {
@@ -165,7 +187,7 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
     function test_NonHolderLockedOut_untilLapse_thenMintsWholePot() public {
         _streamPot(2 * P0_USDC);
         _lock(holder, 1, 3);
-        assertEq(nft.balanceOf(holder, 1), 7, "3 steps burn 3 of index 1 from the holder");
+        assertEq(nft.balanceOf(holder, 1), 7, "3 steps take 3 of index 1 from the holder (story 043: 1 burned, 2 escrowed)");
         assertEq(nft.balanceOf(other, 1), 10, "third party untouched");
 
         // potSteps 2 <= 3: locked out. The refusal comes from the gate before any value moves.
@@ -189,7 +211,7 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
         assertFalse(p.lockedOut);
         assertEq(p.free, 4);
         vm.expectEmit(address(gate));
-        emit LockLapsed(holder, 3, 4);
+        emit LockLapsed(holder, 3, 4, 3 - 1);
         (uint256 totalPaid, uint256 free, uint256 paid) = _batchAs(other);
         assertEq(free, 4, "whole pot minted free");
         assertEq(nft.balanceOf(recipient, IDX), free + paid, "NFTs minted");
@@ -225,7 +247,7 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
 
         vm.recordLogs();
         vm.expectEmit(address(gate));
-        emit LockClaimed(holder, 4, 3);
+        emit LockClaimed(holder, 4, 3, 3, 4 - 3);
         (, uint256 free, uint256 paid) = _batchAs(holder);
         assertEq(_countTempDiscount(vm.getRecordedLogs()), 0, "no TempDiscountApplied");
         assertEq(free, 3);
@@ -251,7 +273,7 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
         _lock(holder, 1, 5);
         _streamPot(2 * P0_USDC);
         vm.expectEmit(address(gate));
-        emit LockClaimed(holder, 5, 2);
+        emit LockClaimed(holder, 5, 2, 2, 5 - 2);
         (, uint256 free,) = _batchAs(holder);
         assertEq(free, 2, "pot-forced smaller batch");
         (address h,,) = _lockState();
@@ -313,7 +335,7 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
         _streamPot(3 * P0_USDC); // lapsed (3 > 2), still recorded
         vm.prank(other);
         vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__LockRecorded.selector, holder));
-        gate.lock(1, 5);
+        nft.safeTransferFrom(other, address(gate), 1, 5, "");
 
         // A public batch ends it (the former holder could too, D2; here a third party does).
         address third = makeAddr("third");
@@ -321,7 +343,7 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
         vm.prank(third);
         usds.approve(address(batch), type(uint256).max);
         vm.expectEmit(address(gate));
-        emit LockLapsed(holder, 2, 3);
+        emit LockLapsed(holder, 2, 3, 2 - 1);
         _batchAs(third);
 
         _lock(other, 3, 2);
@@ -338,7 +360,7 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
         _batchAs(holder);
         vm.prank(other);
         vm.expectRevert(StepLockGate.StepLock__PublicBatchRequired.selector);
-        gate.lock(1, 1);
+        nft.safeTransferFrom(other, address(gate), 1, 1, "");
 
         _streamPot(P0_USDC + P0_USDC / 2); // P0 grew 1 bp per paid mint: 1.5 steps' USDC for 1 step
         _batchAs(other); // public batch
@@ -374,7 +396,7 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
         uint256 viewLater = batch.potSteps();
         assertEq(viewLater, 3);
         vm.expectEmit(address(gate));
-        emit LockLapsed(holder, viewSteps, viewLater);
+        emit LockLapsed(holder, viewSteps, viewLater, viewSteps - 1);
         (, uint256 free,) = _batchAs(other);
         assertEq(free, viewLater, "in-batch potSteps == view");
     }
@@ -385,7 +407,7 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
         assertEq(batch.potSteps(), 5);
         vm.prank(holder);
         vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__WouldBeLapsed.selector, 5, 4));
-        gate.lock(1, 4);
+        nft.safeTransferFrom(holder, address(gate), 1, 4, "");
         _lock(holder, 1, 5);
     }
 
@@ -516,7 +538,7 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
         (,, live) = _lockState();
         assertFalse(live);
         vm.expectEmit(address(gate));
-        emit LockLapsed(holder, 3, 4);
+        emit LockLapsed(holder, 3, 4, 3 - 1);
         (, uint256 free,) = _batchAs(other);
         assertEq(free, 4, "the public mints the metered pot");
     }
@@ -536,7 +558,7 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
         Preview memory p = _previewFor(other);
         assertFalse(p.lockedOut);
         vm.expectEmit(address(gate));
-        emit LockLapsed(holder, 3, 4);
+        emit LockLapsed(holder, 3, 4, 3 - 1);
         (, uint256 free,) = _batchAs(other);
         assertEq(free, 4, "public mints the whole pot");
         assertEq(batch.availablePotUSDC(), 0);
@@ -578,7 +600,7 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
         uint256 steps = batch.potSteps();
         assertEq(steps, 4);
         vm.expectEmit(address(gate));
-        emit LockLapsed(holder, 3, steps);
+        emit LockLapsed(holder, 3, steps, 3 - 1);
         (, uint256 free,) = _batchAs(other);
         assertEq(free, steps);
     }
@@ -599,7 +621,7 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
         // rolled back with it).
         vm.prank(holder);
         vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__WouldBeLapsed.selector, 2, 1));
-        gate.lock(1, 1);
+        nft.safeTransferFrom(holder, address(gate), 1, 1, "");
         assertEq(batch.availablePotUSDC() / P0_USDC, 10, "reverted lock swept nothing");
 
         // A 3-step lock: the sweep moves the 10 unmetered steps into the stream, raw == metered == 2.
@@ -622,7 +644,7 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
         (,, live) = _lockState();
         assertFalse(live, "lapsed on schedule");
         vm.expectEmit(address(gate));
-        emit LockLapsed(holder, 3, 4);
+        emit LockLapsed(holder, 3, 4, 3 - 1);
         (, uint256 free,) = _batchAs(other);
         assertEq(free, 4);
     }
@@ -662,7 +684,7 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
         assertEq(ph.free, viewSteps, "holder's batch: the metered pot; the donation is swept");
 
         vm.expectEmit(address(gate));
-        emit LockClaimed(holder, 8, viewSteps);
+        emit LockClaimed(holder, 8, viewSteps, viewSteps, 8 - viewSteps);
         (, uint256 free,) = _batchAs(holder);
         assertEq(free, ph.free, "preview == outcome");
         (, uint256 buffer,,) = streamer.streams(address(batch), address(usdc));
@@ -692,7 +714,125 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
         }
         assertLe(block.timestamp - start, 4 days + 1 hours, "lapse on the un-stretched schedule");
         vm.expectEmit(address(gate));
-        emit LockLapsed(holder, 3, 4);
+        emit LockLapsed(holder, 3, 4, 3 - 1);
         _batchAs(other);
+    }
+
+    // =====================================================================
+    // 11. Story 043: escrow end to end with the real lockable minter
+    // =====================================================================
+
+    event BurnDeferred(uint256 indexed id, uint256 amount);
+
+    /// @dev Claim: k = free delivered; k burned in total (1 at lock + k - 1 at claim); the rest is
+    ///      owed and withdrawn by the holder.
+    function test_Escrow_claim_burnsFree_refundsRest_withdraw() public {
+        _lock(holder, 1, 5);
+        assertEq(_burnedOf(1), 1, "compulsory burn at lock");
+        assertEq(nft.balanceOf(address(gate), 1), 4, "rest in escrow");
+        _streamPot(2 * P0_USDC);
+        vm.expectEmit(address(gate));
+        emit LockClaimed(holder, 5, 2, 2, 3);
+        (, uint256 free,) = _batchAs(holder);
+        assertEq(free, 2);
+        assertEq(_burnedOf(1), free, "a claim burns exactly the free it delivered");
+        assertEq(gate.owed(holder, 1), 3);
+        _assertGateAccounting("claimed");
+        vm.prank(holder);
+        gate.withdraw(_one(1));
+        assertEq(nft.balanceOf(holder, 1), 10 - free, "holder paid exactly free NFTs");
+        _assertGateAccounting("withdrawn");
+    }
+
+    /// @dev Lapse: the whole escrow is forfeited and burned in the public batch.
+    function test_Escrow_lapse_forfeitsWholeEscrow() public {
+        _lock(holder, 1, 3);
+        _streamPot(4 * P0_USDC);
+        vm.expectEmit(address(gate));
+        emit LockLapsed(holder, 3, 4, 2);
+        _batchAs(other);
+        assertEq(_burnedOf(1), 3, "the whole lock burned");
+        assertEq(gate.owed(holder, 1), 0, "a lapse refunds nothing");
+        assertEq(nft.balanceOf(address(gate), 1), 0);
+        _assertGateAccounting("lapsed");
+    }
+
+    /// @dev k pin (a): streamer set; k equals `batchMint`'s returned `free`.
+    function test_KPin_a_streamerSet_kEqualsFree() public {
+        _lock(holder, 2, 6);
+        _streamPot(3 * P0_USDC + P0_USDC / 2);
+        uint256 before = _burnedOf(2);
+        (, uint256 free,) = _batchAs(holder);
+        assertEq(free, 3);
+        assertEq(_burnedOf(2), free, "k == free (streamer)");
+        assertEq(before, 1);
+        assertEq(gate.owed(holder, 2), 6 - free);
+    }
+
+    /// @dev k pin (b): NO streamer. The metered `potSteps` (0) is below the raw pot the batch is
+    ///      sized from (3 steps); the gate reads `batchPotSteps()` and still burns exactly `free`.
+    function test_KPin_b_noStreamer_meteredBelowRaw_kEqualsFree() public {
+        vm.prank(owner);
+        batch.setNudgeStreamer(address(0));
+        _lock(holder, 1, 5);
+        _fundPot(3 * P0_USDC);
+        assertEq(batch.potSteps(), 0, "metered figure: nothing streamed");
+        assertEq(batch.batchPotSteps(), 3, "raw sizing pot: 3 steps");
+        (, uint256 free,) = _batchAs(holder);
+        assertEq(free, 3, "the batch pays the raw pot");
+        assertEq(_burnedOf(1), free, "k == free (no streamer, potSteps < potFree)");
+        assertEq(gate.owed(holder, 1), 5 - free);
+        _assertGateAccounting("no streamer");
+    }
+
+    /// @dev k pin (c): the owner lowers `maxFreePerBatch` below a live reservation.
+    function test_KPin_c_maxFreeBelowReserved_kEqualsFree() public {
+        _lock(holder, 1, 6);
+        _streamPot(5 * P0_USDC);
+        vm.prank(owner);
+        batch.setMaxFreePerBatch(2);
+        (, uint256 free,) = _batchAs(holder);
+        assertEq(free, 2);
+        assertEq(_burnedOf(1), free, "k == free (maxFreePerBatch below reserved)");
+        assertEq(gate.owed(holder, 1), 4);
+    }
+
+    /// @dev The gate's burner right revoked mid-life: the holder's batch still completes, the burns
+    ///      stay pending, and `settle()` burns them after re-authorisation.
+    function test_BurnerRevoked_claimCompletes_settleLater() public {
+        _lock(holder, 1, 4);
+        _streamPot(3 * P0_USDC);
+        burnable.setAuthorizedBurner(address(gate), false);
+        vm.expectEmit(address(gate));
+        emit BurnDeferred(1, 2);
+        (, uint256 free,) = _batchAs(holder);
+        assertEq(free, 3, "the mint completes");
+        assertEq(gate.pendingBurn(1), 2);
+        _assertGateAccounting("deferred");
+        burnable.setAuthorizedBurner(address(gate), true);
+        gate.settle();
+        assertEq(gate.pendingBurn(1), 0);
+        assertEq(_burnedOf(1), free);
+        _assertGateAccounting("settled");
+    }
+
+    /// @dev The previous holder's lapse (5, burn deferred) is settled inside the next holder's
+    ///      claim of 7: 12 burned in total.
+    function test_PrevLapseSettledInNextClaim_12Burned() public {
+        _lock(holder, 1, 5);
+        _streamPot(6 * P0_USDC);
+        burnable.setAuthorizedBurner(address(gate), false);
+        _batchAs(other); // public batch ends the lapsed lock; its 4 forfeits stay pending
+        assertEq(gate.pendingBurn(1), 4);
+        burnable.setAuthorizedBurner(address(gate), true);
+
+        _lock(other, 2, 7);
+        _streamPot(7 * P0_USDC + P0_USDC / 2);
+        (, uint256 free,) = _batchAs(other);
+        assertEq(free, 7);
+        assertEq(gate.pendingBurn(1), 0, "the claim's settle burned the old lapse");
+        assertEq(_burnedOf(1) + _burnedOf(2), 12, "5 + 7");
+        assertEq(gate.owed(other, 2), 0);
+        _assertGateAccounting("12");
     }
 }
