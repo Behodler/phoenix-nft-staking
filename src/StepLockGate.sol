@@ -5,83 +5,113 @@ import {INFTMinterV2} from "yield-claim-nft/interfaces/INFTMinterV2.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {IERC1155} from "@openzeppelin/contracts/token/ERC1155/IERC1155.sol";
+import {ERC1155Holder} from "@openzeppelin/contracts/token/ERC1155/utils/ERC1155Holder.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {IPausable} from "pauser/interfaces/IPausable.sol";
 import {IStepLockGate} from "./interfaces/IStepLockGate.sol";
 import {IStepLockMinter} from "./interfaces/IStepLockMinter.sol";
 
 /// @title StepLockGate
-/// @notice Burn a protocol NFT (EYE / SCX / FLX) to reserve the next discounted NFT (story 037).
+/// @notice Escrow protocol NFTs (EYE / SCX / FLX) to reserve upcoming discounted NFTs (story 037,
+///         reworked to escrow by story 043).
 ///
-///         A holder calls `lock(index, steps)`: the gate burns `steps` protocol NFTs of `index` from
-///         `msg.sender` through NFTMinterV2 and reserves that many upcoming discount steps of the
-///         lockable batch minter (`BatchNFTMinterNudgeDiscountLockable`). While the lock is LIVE
+///         LOCK. A holder transfers protocol NFTs of any accepted indices (any mix) to the gate with
+///         `nftToken.safeTransferFrom` / `safeBatchTransferFrom`. The receive hook records a lock of
+///         `reserved = Σ amounts` upcoming discount steps of the lockable batch minter
+///         (`BatchNFTMinterNudgeDiscountLockable`). On a NEW lock exactly one NFT (of `ids[0]`) is
+///         burned at once, the anti-griefing cost; the rest is held in ESCROW. An extension by the
+///         live holder adds everything to escrow and burns nothing. While the lock is LIVE
 ///         (`potSteps <= reserved`) only the holder may batch-mint; their batch is capped at
 ///         `reserved`, and claiming ends the lock. When the pot holds one whole step more than the
 ///         reservation (`potSteps > reserved`) the lock has LAPSED and the public (the former holder
-///         included) may mint the whole pot. Lapse is computed from the pot, never stored: no
-///         timestamp, keeper or poke.
+///         included) may mint the whole pot. Lapse is computed from the pot, never stored.
+///
+///         CLAIM (the holder's own `batchMint` delivers `k` free NFTs): `k` NFTs are burned in total,
+///         the compulsory one plus `k - 1` from escrow, taken in ASCENDING index order. The rest of
+///         the escrow is owed back to the holder and collected with `withdraw(ids)` (pull only).
+///         LAPSE (a public batch ends a lapsed lock): the WHOLE escrow is forfeited and burned. Only
+///         a claim refunds; a lapse refunding would make lock-the-maximum-and-race-the-lapse cheaper
+///         than claiming. `clearLock()` (owner) refunds the escrow: the holder did nothing wrong.
+///
+///         `authorize` (the minter, inside `batchMint`) does ACCOUNTING only: it moves escrow into
+///         `pendingBurn` and `owed`, then attempts every pending burn with a per-call try/catch, so
+///         a failing burn (e.g. the gate's burner right revoked) can never block a mint. A
+///         permissionless, idempotent `settle()` burns whatever is still pending.
 ///
 ///         `potSteps` is the minter's METERED figure (story 038, audit run 29 H-01 `pns29h1`):
 ///         `min(streamedPotUSDC, pot)`, counting only USDC delivered by `NudgeStreamerV2`'s linear
 ///         release. A direct transfer to the minter never advances a lapse in the transaction it
 ///         lands.
 ///
-///         Story 041 (audit run 30 M-01 `pns30m1`): `lock()` first calls `minter.sweepUnmetered()`,
+///         Story 041 (audit run 30 M-01 `pns30m1`): a lock first calls `minter.sweepUnmetered()`,
 ///         which pushes any unmetered pot of at least 1 USDC (story 042's raw `SWEEP_FLOOR_USDC`)
-///         into the stream, so it is metered back out to the public and makes the lock lapse on
-///         schedule rather than freezing under it. It then checks admission against the minter's
-///         BATCH-SIZING pot as a backstop (`minter.batchPotSteps() > reserved` reverts
-///         `StepLock__WouldBeLapsed(steps, reserved)`), so no lock is born over steps a batch could
-///         pay out but the metered lapse test cannot see. Story 042 (audit run 32 M-01 `pns31f2`):
-///         with a streamer set batches size from the metered pot, so `batchPotSteps() ==
-///         potSteps()` and sub-floor dust never trips the backstop; with no streamer it is the raw
-///         pot. Lapse (`authorize`) stays on the metered figure, so a donation still cannot force a
-///         lapse and be recaptured in one transaction (H-01 stays closed).
+///         into the stream. It then checks admission against the minter's BATCH-SIZING pot as a
+///         backstop (`minter.batchPotSteps() > reserved` reverts `StepLock__WouldBeLapsed`), so no
+///         lock is born over steps a batch could pay out but the metered lapse test cannot see.
+///         Story 042 (audit run 32 M-01 `pns31f2`): with a streamer set batches size from the
+///         metered pot, so `batchPotSteps() == potSteps()`; with no streamer it is the raw pot.
+///         Lapse (`authorize`) stays on the metered figure (H-01 stays closed).
 ///
-///         The gate holds nothing: burning happens at deposit, with no escrow and no refund. A
-///         holder who never claims loses the burned NFTs; their steps go to the public at lapse.
+///         k RULE (story 043): the minter never reports the delivered `free` back, so the gate
+///         reproduces it: `k = min(minter.batchPotSteps(), reserved, minter.maxFreePerBatch())`,
+///         read inside `authorize`, where `batchPotSteps()` is exactly the pot `free` is sized
+///         from (metered with a streamer, raw without) and `maxFreePerBatch` covers an owner
+///         lowering it below a live reservation. The minter computes
+///         `free = min(potFree, maxFreePerBatch, reserved)`, so `k == free`.
 ///
 ///         Gap rule (D2, hardcoded): after a lock ends by claim or by `clearLock`, no new lock can
 ///         start until a public batch has happened; a lapsed lock stays recorded (and blocks new
-///         locks) until a public batch ends it. So every lock is followed by at least one public
-///         batch.
+///         locks) until a public batch ends it.
 ///
 ///         `enable()` refuses to switch the gate on until every accepted protocol NFT is priced
 ///         within `maxPriceSpreadBps` of the others and the step price exceeds the highest of them
-///         (decimals-normalised, D8), so the cutover's price equalisation cannot be forgotten.
+///         (decimals-normalised, D8).
 ///
-/// @dev    Design source: phase-2-staging `docs/NudgeLock/step-lock-plan.md` §3.1, §5, §6.
+/// @dev    Design source: phase-2-staging `docs/NudgeLock/step-lock-plan.md` §3.1, §5, §6; escrow
+///         design decided 2026-11-30 (nft-staking story 043).
 ///
 ///         SECURITY: the gate is an authorised burner on NFTMinterV2, whose `burn(holder, ...)`
-///         checks NO approval and NO pause. The gate therefore ONLY ever burns from `msg.sender`
-///         and no function takes a holder / from address. `lock` carries its own `whenNotPaused`.
+///         checks NO approval and NO pause. The gate therefore ONLY ever burns from
+///         `address(this)`, never from a holder or any other address, and no function takes a
+///         holder / from address to burn from. The receive hooks trust ONLY `nftToken` as their
+///         `msg.sender` (anyone can call a hook directly with a forged `from`), reject mints
+///         (`from == address(0)`) and require `operator == from` (an approved operator cannot lock
+///         someone else's NFTs). NFTs never leave the gate except by burn or by the holder's own
+///         `withdraw` (pull: no function ever pushes NFTs to a holder, whose receive hook is
+///         attacker code). There is NO NFT rescue: every NFT the gate holds is escrow, pending burn
+///         or owed, and for every id `balanceOf(gate, id) == escrow + pendingBurn + totalOwed`
+///         (`accounting(id)`). `rescueERC20` exists for stray ERC20s only, never to `owner()`.
 ///
-///         `authorize` (minter only) is deliberately NOT gated by pause or `enabled`: pausing or
-///         disabling the gate stops new locks but never bricks the minter or strips a live holder's
-///         reservation. To stop batches, pause the minter; to drop lock enforcement, the owner can
+///         PAUSE scope: pausing (or disabling) stops new locks and extensions (the hooks) only.
+///         `authorize`, `settle` and `withdraw` are never paused, so mints and refunds are never
+///         frozen. To stop batches, pause the minter; to drop lock enforcement, the owner can
 ///         `clearLock()` or unset the minter's `lockGate`.
 ///
-///         ACTIVE-GATE BINDING (story 039, audit run 29 M-01 `pns29m1`): `lock()` and `enable()`
+///         ACTIVE-GATE BINDING (story 039, audit run 29 M-01 `pns29m1`): a lock and `enable()`
 ///         revert `StepLock__NotActiveGate(active)` unless `minter.lockGate() == address(this)`.
-///         After the minter is unset (`setLockGate(address(0))`) or repointed to another gate, this
-///         gate refuses new locks on its own, so it can never burn NFTs for a reservation the
-///         minter does not enforce. Good practice is still to `disable()` / `pause()` an old gate.
-///         Stale-lock caveat: a lock recorded BEFORE the unset/repoint stays recorded here. The new
-///         gate does not enforce it, and if the minter is later pointed BACK to this gate that old
-///         record is enforced again. Resolve any live lock (the holder's claim, or `clearLock()`)
-///         before unwiring a gate.
+///         Stale-lock caveat: a lock recorded BEFORE the minter is unset / repointed stays recorded
+///         here, with its escrow. Resolve any live lock (the holder's claim, or `clearLock()`,
+///         which refunds) before unwiring a gate.
+///
+///         Reentrancy: the hooks, `authorize`, `settle` and `withdraw` share one guard.
 ///
 ///         Pausing uses the PauserV2 hybrid pattern (OZ `Pausable` + `IPausable` with a settable
 ///         `pauser`), as the minter does.
-contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, IPausable {
-    /// @notice Protocol NFTs burned per reserved step. Hardcoded 1 (plan §2).
+contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, ERC1155Holder, IPausable {
+    using SafeERC20 for IERC20;
+
+    /// @notice Protocol NFTs per reserved step. Hardcoded 1 (plan §2). Also the number of NFTs a
+    ///         NEW lock burns at once (the compulsory, anti-griefing burn).
     uint256 public constant NFTS_PER_STEP = 1;
     /// @notice Scale from the protocol NFTs' USDC price (6 dp) to the step's USDS price (18 dp) (D8).
     uint256 public constant PRICE_SCALE = 1e12;
     /// @notice Basis-point denominator.
     uint256 public constant BPS = 10_000;
 
-    /// @notice The live lock. "Recorded" means `holder != address(0)`.
+    /// @notice The live lock. "Recorded" means `holder != address(0)`. `reserved` is the lock's
+    ///         total steps, INCLUDING the compulsory NFT burned at lock time (escrow = reserved - 1).
     struct Lock {
         address holder;
         uint256 reserved;
@@ -89,10 +119,14 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, IPau
 
     /// @notice The lockable batch minter: sole caller of `authorize`, source of `potSteps`.
     IStepLockMinter public immutable minter;
-    /// @notice NFTMinterV2; the gate is an authorised burner on it.
+    /// @notice NFTMinterV2; the gate is an authorised burner on it and burns only its own balance.
     INFTMinterV2 public immutable nftMinter;
+    /// @notice The ERC1155 holding the protocol NFTs: the only accepted `msg.sender` of the receive
+    ///         hooks and the token `withdraw` pays out. In production it IS `nftMinter` (NFTMinterV2
+    ///         is the ERC1155); deploy scripts must assert `nftToken == nftMinter`.
+    IERC1155 public immutable nftToken;
 
-    /// @notice Protocol NFT indices that may be burned to lock.
+    /// @notice Protocol NFT indices that may be escrowed to lock.
     mapping(uint256 => bool) public acceptedIndex;
     uint256[] private _acceptedIndices;
 
@@ -101,7 +135,7 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, IPau
     uint256 public maxReservedSteps;
     /// @notice Price-spread tolerance for `enable()`, in basis points of the lowest price.
     uint256 public maxPriceSpreadBps;
-    /// @notice Whether `lock` is open. `false` at deploy; only `enable()` sets it.
+    /// @notice Whether locking is open. `false` at deploy; only `enable()` sets it.
     bool public enabled;
     /// @notice Set when a lock ends by claim or `clearLock`; cleared by the next public batch.
     bool public publicBatchRequired;
@@ -109,6 +143,21 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, IPau
     address public pauser;
 
     Lock private _lock;
+
+    /// @notice Escrow of the CURRENT lock, per index.
+    mapping(uint256 => uint256) private _escrow;
+    uint256[] private _escrowIds;
+    mapping(uint256 => bool) private _escrowListed;
+
+    /// @notice NFTs of `id` queued for burning (claim burns, lapse forfeits), burned by `_settle`.
+    mapping(uint256 => uint256) public pendingBurn;
+    uint256[] private _pendingIds;
+    mapping(uint256 => bool) private _pendingListed;
+
+    /// @notice NFTs of `id` owed back to `holder` (claim remainder, `clearLock` refund).
+    mapping(address => mapping(uint256 => uint256)) public owed;
+    /// @notice Sum of `owed[*][id]` over all holders.
+    mapping(uint256 => uint256) public totalOwed;
 
     error StepLock__Locked(address holder, uint256 reserved);
     error StepLock__NotEnabled();
@@ -127,25 +176,43 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, IPau
     error StepLock__NoAcceptedIndices();
     error StepLock__InvalidIndex(uint256 index);
     error StepLock__ZeroAddress();
-    /// @notice `lock()` / `enable()` on a gate the minter does not consult: `active` is the
+    /// @notice A lock / `enable()` on a gate the minter does not consult: `active` is the
     ///         minter's current `lockGate()` (`address(0)` when unset). Story 039 (`pns29m1`).
     error StepLock__NotActiveGate(address active);
+    /// @notice A receive hook called by anything other than `nftToken`.
+    error StepLock__WrongToken(address caller);
+    /// @notice A mint (`from == address(0)`) to the gate: never a lock.
+    error StepLock__MintRejected();
+    /// @notice The transfer's `operator` is not its `from`: only a holder may lock their own NFTs.
+    error StepLock__OperatorNotHolder(address operator, address from);
+    /// @notice `rescueERC20` to `owner()` (no funds ever touch the owner wallet).
+    error StepLock__RecipientIsOwner();
+    /// @notice `withdraw` found nothing owed to the caller for the given ids.
+    error StepLock__NothingOwed();
 
-    /// @notice A new lock: `holder` burned `steps` of `index` and reserved `reserved` steps.
-    event Locked(address indexed holder, uint256 indexed index, uint256 steps, uint256 reserved, uint256 potSteps);
-    /// @notice The live holder burned `steps` more of `index`; the reservation is now `reserved`.
-    event LockExtended(
-        address indexed holder, uint256 indexed index, uint256 steps, uint256 reserved, uint256 potSteps
-    );
-    /// @notice The holder batch-minted with a live lock, ending it.
-    event LockClaimed(address indexed holder, uint256 reserved, uint256 potSteps);
-    /// @notice A public batch ended a lapsed lock.
-    event LockLapsed(address indexed holder, uint256 reserved, uint256 potSteps);
-    /// @notice The owner ended a recorded lock with `clearLock`.
-    event LockCleared(address indexed holder, uint256 reserved);
+    /// @notice A new lock: `holder` escrowed `amounts` of `ids` (one NFT of `ids[0]` burned) and
+    ///         reserved `reserved` steps.
+    event Locked(address indexed holder, uint256[] ids, uint256[] amounts, uint256 reserved, uint256 potSteps);
+    /// @notice The live holder escrowed `amounts` more of `ids`; the reservation is now `reserved`.
+    event LockExtended(address indexed holder, uint256[] ids, uint256[] amounts, uint256 reserved, uint256 potSteps);
+    /// @notice The holder batch-minted with a live lock, ending it: `k` NFTs burned in total
+    ///         (compulsory one included), `refunded` owed back.
+    event LockClaimed(address indexed holder, uint256 reserved, uint256 potSteps, uint256 k, uint256 refunded);
+    /// @notice A public batch ended a lapsed lock; the whole escrow (`forfeited`) goes to burn.
+    event LockLapsed(address indexed holder, uint256 reserved, uint256 potSteps, uint256 forfeited);
+    /// @notice The owner ended a recorded lock with `clearLock`; the escrow (`refunded`) is owed back.
+    event LockCleared(address indexed holder, uint256 reserved, uint256 refunded);
+    /// @notice `amount` pending NFTs of `id` were burned from the gate's own balance.
+    event Settled(uint256 indexed id, uint256 amount);
+    /// @notice The burn of `amount` pending NFTs of `id` failed; they stay pending for `settle()`.
+    event BurnDeferred(uint256 indexed id, uint256 amount);
+    /// @notice `holder` collected `amounts` of `ids` they were owed.
+    event Withdrawn(address indexed holder, uint256[] ids, uint256[] amounts);
+    /// @notice The owner moved a stray ERC20 out.
+    event ERC20Rescued(address indexed token, address indexed to, uint256 amount);
     /// @notice `enable()` passed its price checks.
     event Enabled(uint256 minPrice, uint256 maxPrice, uint256 stepPrice);
-    /// @notice `disable()` closed `lock`.
+    /// @notice `disable()` closed locking.
     event Disabled();
     /// @notice `index` was accepted or removed as a lock currency.
     event AcceptedIndexSet(uint256 indexed index, bool accepted);
@@ -166,9 +233,10 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, IPau
         _;
     }
 
-    /// @param initialOwner       Owner (setters, `enable`/`disable`, `clearLock`).
+    /// @param initialOwner       Owner (setters, `enable`/`disable`, `clearLock`, `rescueERC20`).
     /// @param minter_            The lockable batch minter.
     /// @param nftMinter_         NFTMinterV2 (the gate must be authorised as a burner on it).
+    /// @param nftToken_          The protocol NFTs' ERC1155 (NFTMinterV2 itself in production).
     /// @param acceptedIndices_   Initial lock currencies; each non-zero and not the minter's
     ///                           `dispatcherIndex()`. Duplicates are listed once.
     /// @param maxReservedSteps_  Must be below the minter's `maxFreePerBatch()`.
@@ -177,15 +245,17 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, IPau
         address initialOwner,
         IStepLockMinter minter_,
         INFTMinterV2 nftMinter_,
+        IERC1155 nftToken_,
         uint256[] memory acceptedIndices_,
         uint256 maxReservedSteps_,
         uint256 maxPriceSpreadBps_
     ) Ownable(initialOwner) {
-        if (address(minter_) == address(0) || address(nftMinter_) == address(0)) {
+        if (address(minter_) == address(0) || address(nftMinter_) == address(0) || address(nftToken_) == address(0)) {
             revert StepLock__ZeroAddress();
         }
         minter = minter_;
         nftMinter = nftMinter_;
+        nftToken = nftToken_;
         for (uint256 i; i < acceptedIndices_.length; ++i) {
             _setAcceptedIndex(acceptedIndices_[i], true);
         }
@@ -194,47 +264,94 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, IPau
     }
 
     // =====================================================================
-    // Lock lifecycle
+    // Lock: ERC1155 receive hooks
     // =====================================================================
 
-    /// @notice Burn `steps` protocol NFTs of `index` from `msg.sender` to start or extend a lock.
-    /// @dev    With a live lock only its holder may call (extension). Otherwise a new lock needs no
-    ///         recorded lock (a lapsed one must first be ended by a public batch) and no pending
-    ///         public batch (gap rule). The resulting reservation must not exceed
-    ///         `maxReservedSteps`, must stay below the minter's live `maxFreePerBatch`, and must be
-    ///         live (`potSteps <= reserved`) so nobody burns into an already-lapsed lock. Effects
-    ///         before the burn. ALWAYS burns from `msg.sender`.
-    ///
-    ///         Right after the `enabled` check (so `NotEnabled` takes precedence), and before any
-    ///         state change or burn, the gate requires `minter.lockGate() == address(this)` and
-    ///         otherwise reverts `StepLock__NotActiveGate(active)` (story 039, `pns29m1`): a gate the
-    ///         minter no longer consults must not burn NFTs for an unenforced reservation.
-    ///
-    ///         Story 041 (`pns30m1`): after the index/steps checks the gate calls
-    ///         `minter.sweepUnmetered()` (never reverts; unmetered pot of at least 1 USDC goes to the
-    ///         stream, story 042), then reads `potSteps()`. Admission then requires BOTH the backstop
-    ///         (`batchPotSteps() <= reserved`, else `StepLock__WouldBeLapsed(steps, reserved)`; story
-    ///         042: the batch-sizing figure, metered with a streamer set, raw without) and the
-    ///         existing metered check. Reentrancy chain: gate guard -> minter guard -> streamer
-    ///         guard; nothing calls back into the gate.
-    /// @param  index Accepted protocol NFT index to burn.
-    /// @param  steps Steps to reserve (`steps * NFTS_PER_STEP` NFTs burned).
-    function lock(uint256 index, uint256 steps) external whenNotPaused nonReentrant {
+    /// @notice Lock (or extend) by `safeTransferFrom(holder, gate, id, amount, "")` on `nftToken`.
+    /// @dev    See `_lockFrom`. Paused → `EnforcedPause`. Any revert reverts the transfer, so a
+    ///         refused lock never strands NFTs.
+    /// @return The `onERC1155Received` selector.
+    function onERC1155Received(address operator, address from, uint256 id, uint256 amount, bytes memory)
+        public
+        override
+        whenNotPaused
+        nonReentrant
+        returns (bytes4)
+    {
+        uint256[] memory ids = new uint256[](1);
+        uint256[] memory amounts = new uint256[](1);
+        ids[0] = id;
+        amounts[0] = amount;
+        _lockFrom(operator, from, ids, amounts);
+        return this.onERC1155Received.selector;
+    }
+
+    /// @notice Lock (or extend) by `safeBatchTransferFrom(holder, gate, ids, amounts, "")` on
+    ///         `nftToken`. Any mix of accepted indices; the compulsory burn of a NEW lock is one
+    ///         NFT of `ids[0]`, so the caller chooses which index pays it.
+    /// @dev    See `_lockFrom`.
+    /// @return The `onERC1155BatchReceived` selector.
+    function onERC1155BatchReceived(
+        address operator,
+        address from,
+        uint256[] memory ids,
+        uint256[] memory amounts,
+        bytes memory
+    ) public override whenNotPaused nonReentrant returns (bytes4) {
+        _lockFrom(operator, from, ids, amounts);
+        return this.onERC1155BatchReceived.selector;
+    }
+
+    /// @dev The lock, in order: (1) `msg.sender == nftToken`; (2) not a mint, `operator == from`;
+    ///      (3) every id accepted, every amount non-zero, `steps = Σ amounts > 0`; (4) the
+    ///      admission sequence of story 037's `lock()` (`_admit`); (5) effects: the lock and the
+    ///      escrow; (6) a NEW lock burns one NFT of `ids[0]` from the gate's own balance (must
+    ///      succeed); an extension burns nothing; (7) the event.
+    function _lockFrom(address operator, address from, uint256[] memory ids, uint256[] memory amounts) private {
+        if (msg.sender != address(nftToken)) revert StepLock__WrongToken(msg.sender);
+        if (from == address(0)) revert StepLock__MintRejected();
+        if (operator != from) revert StepLock__OperatorNotHolder(operator, from);
+        uint256 steps;
+        uint256 n = ids.length;
+        for (uint256 i; i < n; ++i) {
+            if (!acceptedIndex[ids[i]]) revert StepLock__IndexNotAccepted(ids[i]);
+            if (amounts[i] == 0) revert StepLock__ZeroSteps();
+            steps += amounts[i];
+        }
+        if (steps == 0) revert StepLock__ZeroSteps();
+
+        (bool extending, uint256 reserved, uint256 p) = _admit(from, steps);
+
+        _lock = Lock({holder: from, reserved: reserved});
+        for (uint256 i; i < n; ++i) {
+            _addEscrow(ids[i], amounts[i]);
+        }
+
+        if (extending) {
+            emit LockExtended(from, ids, amounts, reserved, p);
+        } else {
+            _escrow[ids[0]] -= NFTS_PER_STEP;
+            emit Locked(from, ids, amounts, reserved, p);
+            nftMinter.burn(address(this), ids[0], NFTS_PER_STEP);
+        }
+    }
+
+    /// @dev Story 037's admission sequence, unchanged in order: `enabled`; active gate (039);
+    ///      `minter.sweepUnmetered()` (041); live/extend vs new (`Locked`, `LockRecorded`,
+    ///      `PublicBatchRequired`); `ExceedsMaxReserved`; `ExceedsMaxFreePerBatch`; the
+    ///      `batchPotSteps` backstop (041/042); the metered `WouldBeLapsed`.
+    function _admit(address holder, uint256 steps) private returns (bool extending, uint256 reserved, uint256 p) {
         if (!enabled) revert StepLock__NotEnabled();
         address active = minter.lockGate();
         if (active != address(this)) revert StepLock__NotActiveGate(active);
-        if (!acceptedIndex[index]) revert StepLock__IndexNotAccepted(index);
-        if (steps == 0) revert StepLock__ZeroSteps();
 
         // Story 041 (`pns30m1`, mitigation 1): sweep unmetered pot into the stream BEFORE the pot
-        // read (story 042: unmetered USDC of 1 USDC or more; dust below it is never batchable).
+        // read (story 042: unmetered USDC of 1 USDC or more).
         minter.sweepUnmetered();
-        uint256 p = minter.potSteps();
+        p = minter.potSteps();
         Lock memory l = _lock;
-        bool extending;
-        uint256 reserved;
         if (l.holder != address(0) && p <= l.reserved) {
-            if (msg.sender != l.holder) revert StepLock__Locked(l.holder, l.reserved);
+            if (holder != l.holder) revert StepLock__Locked(l.holder, l.reserved);
             extending = true;
             reserved = l.reserved + steps;
         } else {
@@ -247,45 +364,77 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, IPau
         if (reserved > maxReserved) revert StepLock__ExceedsMaxReserved(reserved, maxReserved);
         uint256 maxFree = minter.maxFreePerBatch();
         if (reserved >= maxFree) revert StepLock__ExceedsMaxFreePerBatch(reserved, maxFree);
-        {
-            // Story 041 (`pns30m1`, mitigation 2 backstop), story 042 (`pns31f2`): the pot a batch
-            // would size from decides whether a reservation may be born (metered with a streamer
-            // set, raw without). `authorize` is unchanged: lapse stays metered.
-            uint256 sizing = minter.batchPotSteps();
-            if (sizing > reserved) revert StepLock__WouldBeLapsed(sizing, reserved);
-        }
+        // Story 041 backstop, story 042 sizing figure (metered with a streamer, raw without).
+        uint256 sizing = minter.batchPotSteps();
+        if (sizing > reserved) revert StepLock__WouldBeLapsed(sizing, reserved);
         if (p > reserved) revert StepLock__WouldBeLapsed(p, reserved);
-
-        _lock = Lock({holder: msg.sender, reserved: reserved});
-        if (extending) {
-            emit LockExtended(msg.sender, index, steps, reserved, p);
-        } else {
-            emit Locked(msg.sender, index, steps, reserved, p);
-        }
-
-        nftMinter.burn(msg.sender, index, steps * NFTS_PER_STEP);
     }
+
+    // =====================================================================
+    // authorize / settle / withdraw
+    // =====================================================================
 
     /// @inheritdoc IStepLockGate
     /// @dev    Minter only. NOT gated by pause or `enabled`. Live lock: a non-holder reverts
-    ///         `StepLock__Locked(holder, reserved)`; the holder gets `reserved`, the lock ends and
-    ///         `publicBatchRequired` is set. No live lock: returns `type(uint256).max`, ends a
-    ///         recorded (lapsed) lock and clears `publicBatchRequired` — this is a public batch.
+    ///         `StepLock__Locked(holder, reserved)`. The holder's CLAIM: `k` (the k rule, see the
+    ///         contract header) NFTs burn in total, so `k - 1` move from escrow to `pendingBurn` in
+    ///         ascending index order and the remainder to `owed[holder]`; the lock ends,
+    ///         `publicBatchRequired` is set and `reserved` is returned. No live lock: a recorded
+    ///         (lapsed) lock is ended and its WHOLE escrow moves to `pendingBurn`;
+    ///         `publicBatchRequired` is cleared and `type(uint256).max` returned (a public batch).
+    ///         Finally `_settle()` tries every pending burn; it never reverts. A batch that reverts
+    ///         later rolls all of this back.
     function authorize(address caller, uint256 potSteps) external onlyMinter nonReentrant returns (uint256 cap) {
         Lock memory l = _lock;
         if (l.holder != address(0) && potSteps <= l.reserved) {
             if (caller != l.holder) revert StepLock__Locked(l.holder, l.reserved);
+            uint256 k = _claimK(l.reserved);
             delete _lock;
             publicBatchRequired = true;
-            emit LockClaimed(l.holder, l.reserved, potSteps);
+            (, uint256 refunded) = _releaseEscrow(l.holder, k == 0 ? 0 : k - NFTS_PER_STEP);
+            emit LockClaimed(l.holder, l.reserved, potSteps, k, refunded);
+            _settle();
             return l.reserved;
         }
         if (l.holder != address(0)) {
             delete _lock;
-            emit LockLapsed(l.holder, l.reserved, potSteps);
+            (uint256 forfeited,) = _releaseEscrow(address(0), type(uint256).max);
+            emit LockLapsed(l.holder, l.reserved, potSteps, forfeited);
         }
         publicBatchRequired = false;
+        _settle();
         return type(uint256).max;
+    }
+
+    /// @notice Burn every pending NFT the gate holds. Permissionless and idempotent: with nothing
+    ///         pending (or every burn still failing) it is a no-op, never a revert. It burns only the
+    ///         gate's own balance, so the caller has no influence over what is burned. Not paused.
+    function settle() external nonReentrant {
+        _settle();
+    }
+
+    /// @notice Collect the NFTs owed to `msg.sender` for `ids` (claim remainder, `clearLock`
+    ///         refund) in one `safeBatchTransferFrom`. Pull only; never paused. Reverts
+    ///         `StepLock__NothingOwed` when nothing is owed for any of `ids`. A duplicated id pays
+    ///         once (its later entries carry 0).
+    /// @param  ids Indices to collect.
+    function withdraw(uint256[] calldata ids) external nonReentrant {
+        uint256 n = ids.length;
+        uint256[] memory amounts = new uint256[](n);
+        uint256 total;
+        for (uint256 i; i < n; ++i) {
+            uint256 id = ids[i];
+            uint256 a = owed[msg.sender][id];
+            if (a != 0) {
+                owed[msg.sender][id] = 0;
+                totalOwed[id] -= a;
+                amounts[i] = a;
+                total += a;
+            }
+        }
+        if (total == 0) revert StepLock__NothingOwed();
+        emit Withdrawn(msg.sender, ids, amounts);
+        nftToken.safeBatchTransferFrom(address(this), msg.sender, ids, amounts, "");
     }
 
     /// @inheritdoc IStepLockGate
@@ -300,7 +449,8 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, IPau
         return (type(uint256).max, false);
     }
 
-    /// @notice Owner emergency lever: end the recorded lock (live or lapsed) with no refund.
+    /// @notice Owner emergency lever: end the recorded lock (live or lapsed). The holder did nothing
+    ///         wrong, so the whole escrow is owed back to them (the compulsory NFT stays burned).
     /// @dev    Sets `publicBatchRequired`, so a public batch still separates two locks. Reverts
     ///         `StepLock__NoLock` when no lock is recorded.
     function clearLock() external onlyOwner {
@@ -308,7 +458,20 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, IPau
         if (l.holder == address(0)) revert StepLock__NoLock();
         delete _lock;
         publicBatchRequired = true;
-        emit LockCleared(l.holder, l.reserved);
+        (, uint256 refunded) = _releaseEscrow(l.holder, 0);
+        emit LockCleared(l.holder, l.reserved, refunded);
+    }
+
+    /// @notice Move a stray ERC20 out. Never to `address(0)` or `owner()`. There is NO NFT rescue:
+    ///         every NFT the gate holds is escrow, pending burn or owed.
+    /// @param  token  The ERC20.
+    /// @param  to     Recipient.
+    /// @param  amount Amount.
+    function rescueERC20(IERC20 token, address to, uint256 amount) external onlyOwner {
+        if (to == address(0)) revert StepLock__ZeroAddress();
+        if (to == owner()) revert StepLock__RecipientIsOwner();
+        token.safeTransfer(to, amount);
+        emit ERC20Rescued(address(token), to, amount);
     }
 
     // =====================================================================
@@ -317,7 +480,7 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, IPau
 
     /// @notice The recorded lock and whether it is live at the minter's current `potSteps()`.
     /// @return holder   The holder (`address(0)` when no lock is recorded).
-    /// @return reserved The reserved steps.
+    /// @return reserved The reserved steps (compulsory burned NFT included).
     /// @return live     True while `potSteps() <= reserved` (a recorded lock that is not live has
     ///                  lapsed and is ended by the next public batch).
     function lockInfo() external view returns (address holder, uint256 reserved, bool live) {
@@ -325,6 +488,37 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, IPau
         holder = l.holder;
         reserved = l.reserved;
         live = holder != address(0) && minter.potSteps() <= reserved;
+    }
+
+    /// @notice The current lock's escrow (`reserved - 1` in total), per index, unsorted.
+    /// @return ids     Escrowed indices.
+    /// @return amounts Escrowed amounts.
+    function escrow() external view returns (uint256[] memory ids, uint256[] memory amounts) {
+        uint256 n = _escrowIds.length;
+        ids = new uint256[](n);
+        amounts = new uint256[](n);
+        for (uint256 i; i < n; ++i) {
+            ids[i] = _escrowIds[i];
+            amounts[i] = _escrow[ids[i]];
+        }
+    }
+
+    /// @notice The current lock's escrow of `id`.
+    function escrowOf(uint256 id) external view returns (uint256) {
+        return _escrow[id];
+    }
+
+    /// @notice Indices with pending burns (order not significant).
+    function pendingBurnIndices() external view returns (uint256[] memory) {
+        return _pendingIds;
+    }
+
+    /// @notice Per-id accounting check: `balance == accounted` must hold for every id at all times.
+    /// @return balance   `nftToken.balanceOf(gate, id)`.
+    /// @return accounted `escrow + pendingBurn + totalOwed` of `id`.
+    function accounting(uint256 id) external view returns (uint256 balance, uint256 accounted) {
+        balance = nftToken.balanceOf(address(this), id);
+        accounted = _escrow[id] + pendingBurn[id] + totalOwed[id];
     }
 
     /// @notice The accepted lock-currency indices (order not significant).
@@ -336,17 +530,14 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, IPau
     // enable / disable (plan §6)
     // =====================================================================
 
-    /// @notice Open `lock`. Reverts unless there is at least one accepted index and, over the
+    /// @notice Open locking. Reverts unless there is at least one accepted index and, over the
     ///         accepted prices `p_i = nftMinter.configs(i).price` (USDC, 6 dp):
     ///         `(max - min) * 10_000 <= maxPriceSpreadBps * min` with `min > 0`, and the step price
     ///         `nftMinter.configs(minter.dispatcherIndex()).price` (USDS, 18 dp) is strictly greater
     ///         than `max * PRICE_SCALE`. Last, the minter must already consult this gate
-    ///         (`minter.lockGate() == address(this)`), else `StepLock__NotActiveGate(active)`:
-    ///         wire the minter (`setLockGate(gate)`) BEFORE enabling (story 039, `pns29m1`).
-    /// @dev    The price checks run only here, never on `lock`. A later `disable()` / `enable()`
-    ///         re-checks. The active-gate check runs here AND on every `lock`, because an already
-    ///         enabled gate can be unwired later; `disable()` stays unchecked so an unwired gate can
-    ///         always be switched off.
+    ///         (`minter.lockGate() == address(this)`), else `StepLock__NotActiveGate(active)`.
+    /// @dev    The price checks run only here, never on a lock. The active-gate check runs here AND
+    ///         on every lock; `disable()` stays unchecked so an unwired gate can always be closed.
     function enable() external onlyOwner {
         uint256 n = _acceptedIndices.length;
         if (n == 0) revert StepLock__NoAcceptedIndices();
@@ -369,7 +560,7 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, IPau
         emit Enabled(minPrice, maxPrice, stepPrice);
     }
 
-    /// @notice Close `lock`. An existing lock keeps working through `authorize`.
+    /// @notice Close locking. An existing lock keeps working through `authorize`.
     function disable() external onlyOwner {
         enabled = false;
         emit Disabled();
@@ -380,7 +571,8 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, IPau
     // =====================================================================
 
     /// @notice Accept or remove `index` as a lock currency. Accepting rejects index 0 and the
-    ///         minter's own `dispatcherIndex()` (the step index).
+    ///         minter's own `dispatcherIndex()` (the step index). Removing an index does not touch
+    ///         escrow, pending burns or owed NFTs of it.
     function setAcceptedIndex(uint256 index, bool accepted) external onlyOwner {
         _setAcceptedIndex(index, accepted);
     }
@@ -402,12 +594,13 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, IPau
         pauser = newPauser;
     }
 
-    /// @notice Pause `lock`. Pauser only. `authorize` is unaffected.
+    /// @notice Pause new locks and extensions. Pauser only. `authorize`, `settle` and `withdraw`
+    ///         are unaffected.
     function pause() external override onlyPauser {
         _pause();
     }
 
-    /// @notice Resume `lock`. Pauser only.
+    /// @notice Resume locking. Pauser only.
     function unpause() external override onlyPauser {
         _unpause();
     }
@@ -415,6 +608,101 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, IPau
     // =====================================================================
     // Internal
     // =====================================================================
+
+    /// @dev The k rule: the free NFTs the holder's batch delivers, `min(batchPotSteps, reserved,
+    ///      maxFreePerBatch)`, mirroring the minter's `free = min(potFree, maxFreePerBatch,
+    ///      lockCap)`. Read inside `authorize`, after the batch's sweep, flush and credit, so
+    ///      `batchPotSteps()` is exactly the pot the batch sizes `free` from.
+    function _claimK(uint256 reserved) private view returns (uint256 k) {
+        k = minter.batchPotSteps();
+        if (k > reserved) k = reserved;
+        uint256 maxFree = minter.maxFreePerBatch();
+        if (k > maxFree) k = maxFree;
+    }
+
+    function _addEscrow(uint256 id, uint256 amount) private {
+        if (!_escrowListed[id]) {
+            _escrowListed[id] = true;
+            _escrowIds.push(id);
+        }
+        _escrow[id] += amount;
+    }
+
+    function _addPending(uint256 id, uint256 amount) private {
+        if (!_pendingListed[id]) {
+            _pendingListed[id] = true;
+            _pendingIds.push(id);
+        }
+        pendingBurn[id] += amount;
+    }
+
+    /// @dev Empty the current escrow in ASCENDING index order: the first `burnBudget` NFTs go to
+    ///      `pendingBurn`, the rest is owed to `holder`. Lapse passes `type(uint256).max` (all
+    ///      burned, `holder` unused); `clearLock` passes 0 (all owed).
+    function _releaseEscrow(address holder, uint256 burnBudget) private returns (uint256 burned, uint256 refunded) {
+        uint256[] memory ids = _escrowIds;
+        uint256 n = ids.length;
+        // Insertion sort: bounded by the distinct ids escrowed (the small accepted set).
+        for (uint256 i = 1; i < n; ++i) {
+            uint256 v = ids[i];
+            uint256 j = i;
+            while (j > 0 && ids[j - 1] > v) {
+                ids[j] = ids[j - 1];
+                --j;
+            }
+            ids[j] = v;
+        }
+        for (uint256 i; i < n; ++i) {
+            uint256 id = ids[i];
+            uint256 amount = _escrow[id];
+            _escrow[id] = 0;
+            _escrowListed[id] = false;
+            uint256 toBurn = amount < burnBudget ? amount : burnBudget;
+            if (toBurn != 0) {
+                burnBudget -= toBurn;
+                burned += toBurn;
+                _addPending(id, toBurn);
+            }
+            uint256 rest = amount - toBurn;
+            if (rest != 0) {
+                owed[holder][id] += rest;
+                totalOwed[id] += rest;
+                refunded += rest;
+            }
+        }
+        delete _escrowIds;
+    }
+
+    /// @dev Try every pending burn, from `address(this)` only, each in its own try/catch: success
+    ///      zeroes it and emits `Settled`, failure leaves it pending and emits `BurnDeferred`. NEVER
+    ///      reverts. Not `try this.settle()`: the caller holds the reentrancy guard, so the
+    ///      self-call would always fail and be swallowed.
+    function _settle() private {
+        uint256 n = _pendingIds.length;
+        uint256 i;
+        while (i < n) {
+            uint256 id = _pendingIds[i];
+            uint256 amount = pendingBurn[id];
+            bool done = amount == 0;
+            if (!done) {
+                try nftMinter.burn(address(this), id, amount) {
+                    pendingBurn[id] = 0;
+                    done = true;
+                    emit Settled(id, amount);
+                } catch {
+                    emit BurnDeferred(id, amount);
+                }
+            }
+            if (done) {
+                _pendingListed[id] = false;
+                _pendingIds[i] = _pendingIds[n - 1];
+                _pendingIds.pop();
+                --n;
+            } else {
+                ++i;
+            }
+        }
+    }
 
     function _setAcceptedIndex(uint256 index, bool accepted) private {
         if (accepted) {
