@@ -1069,7 +1069,7 @@ and frozen and is not modified. Everything in §9 applies unchanged except as li
    `LockGateSet(previous, current)`, callable while paused). `address(0)` means no lock: the gate
    is not called, the lock cap is `type(uint256).max`, and the contract behaves exactly like its
    predecessor. The gate reads this getter back through `IStepLockMinter.lockGate()` and refuses
-   `lock()` / `enable()` unless it names that gate (story 039, audit run 29 M-01 `pns29m1`; see
+   new locks and `enable()` unless it names that gate (story 039, audit run 29 M-01 `pns29m1`; see
    §11.3 and §11.4), so wire the minter first, then `enable()` the gate. An unset or repoint makes
    the old gate refuse new locks on its own. The five predecessor suites are copied as
    `test/BatchNFTMinterNudgeDiscountLockable{,Boost,Buy,Stream,Invariant}.t.sol` and run with the
@@ -1218,15 +1218,22 @@ assertions flipped, the sub-$1 residual, liveness, preview == outcome, fallback,
 `invariant_FreeNeverExceedsMeteredSteps`, `invariant_DonationNeverCompletesStep` and
 `invariant_RawMinusMeteredBelowSweepFloor`.
 
-## 11. StepLockGate (story 037)
+## 11. StepLockGate (story 037; escrow rework story 043)
 
-`src/StepLockGate.sol` is the gate §10 consults. A holder burns protocol NFTs (EYE / SCX / FLX,
-indices 1 / 2 / 3) to reserve upcoming discount steps of the lockable minter. Design source:
-phase-2-staging `docs/NudgeLock/step-lock-plan.md` §3.1, §5, §6.
+`src/StepLockGate.sol` is the gate §10 consults. A holder **escrows** protocol NFTs (EYE / SCX /
+FLX, indices 1 / 2 / 3) with the gate to reserve upcoming discount steps of the lockable minter. One
+NFT burns at lock time; on a claim the holder pays exactly one NFT per free NFT delivered and gets
+the rest back; on a lapse the whole escrow is forfeited (§11.6). Design source: phase-2-staging
+`docs/NudgeLock/step-lock-plan.md` §3.1, §5, §6; escrow design decided with the human on
+2026-11-30 (story 043).
 
 ### 11.1 Lifecycle
 
-A lock is `{holder, reserved}`. It is **live** while `potSteps <= reserved` and **lapsed** once the
+A lock is `{holder, reserved}`, where `reserved` counts the lock's whole steps, the compulsory
+burned NFT included (its escrow is `reserved - 1`). It is made by **transferring** accepted
+protocol NFTs to the gate (`nftToken.safeTransferFrom` / `safeBatchTransferFrom`, any mix of
+indices); the ERC1155 receive hook does the rest (§11.6). There is no `lock(index, steps)` any
+more. It is **live** while `potSteps <= reserved` and **lapsed** once the
 pot holds one whole step more (`potSteps >= reserved + 1`). Lapse is computed from the pot every
 time the gate is asked, never stored: no timestamp, keeper or poke.
 
@@ -1254,7 +1261,7 @@ transaction, lapse a live lock and mint every step the holder had reserved. Now:
   into the `NudgeStreamerV2` discount-token stream with `collectNudge`, where it is metered back out
   to the public. It runs at the entry of every `batchMint` (before the flush and before the
   payment pull, so a payment token equal to the discount token is never streamed) and at the start
-  of every `lock()`, and anyone may call it. A larger unmetered pot therefore makes the next lock
+  of every lock (the receive hook), and anyone may call it. A larger unmetered pot therefore makes the next lock
   lapse **sooner**, instead of freezing under it.
   - **1 USDC raw floor** (story 042; story 041's floor was one step, `netUSD(excess) < P0`).
     Unmetered excess below `SWEEP_FLOOR_USDC = 1e6` raw is left in place, whatever the PSM `tin`.
@@ -1263,7 +1270,7 @@ transaction, lapse a live lock and mint every step the holder had reserved. Now:
     `minRestart` (story 040) is credited without restarting the window, which is why
     `minRestart(USDC)` must be `<= SWEEP_FLOOR_USDC`.
   - **Skip, never revert.** No streamer, no discount token, an unregistered stream, no excess, or an
-    unpriceable step: the sweep is a no-op, so it can never brick `batchMint` or `lock()`.
+    unpriceable step: the sweep is a no-op, so it can never brick `batchMint` or a lock.
   - **Previews model the sweep.** `previewBatch`, `previewBoost` and `previewBatchFor` use the
     same batch-sizing pot as `batchMint` (story 042: metered with a streamer set), so quotes match
     outcomes.
@@ -1276,7 +1283,7 @@ transaction, lapse a live lock and mint every step the holder had reserved. Now:
   - `setDiscountToken` with the **current** token is a no-op (it used to zero `streamedPotUSDC`,
     so the next sweep re-streamed the whole pot and delayed the subsidy by a window).
 - **Batch-sizing admission backstop** (story 041, mitigation 2; story 042 `batchPotSteps`). After
-  the sweep, `lock()` also refuses a reservation below the whole steps the next batch would size
+  the sweep, a lock also refuses a reservation below the whole steps the next batch would size
   from: `batchPotSteps() > reserved` reverts `StepLock__WouldBeLapsed(steps, reserved)`, before the
   existing metered check. Story 041's `rawPotSteps()` measured the raw, unswept pot, so parked
   sub-step dust that floor rounding lifted over a step boundary made it fire spuriously (run-32
@@ -1295,31 +1302,35 @@ transaction, lapse a live lock and mint every step the holder had reserved. Now:
   pot, and the `batchPotSteps()` backstop (raw in that mode) stops a new lock being born over
   unmetered steps.
 
-`lock()` calls `minter.sweepUnmetered()`, then reads the minter's `potSteps()` view (which includes
+A lock calls `minter.sweepUnmetered()`, then reads the minter's `potSteps()` view (which includes
 the un-flushed stream) and `batchPotSteps()` for the backstop; `authorize` uses the post-flush figure
-the minter passes. §10 pins the two equal. The reentrancy chain on `lock()` is gate guard → minter
+the minter passes. §10 pins the two equal. The reentrancy chain on a lock is gate guard → minter
 guard → streamer guard; nothing calls back into the gate.
 
 | Call | Live lock | No live lock |
 |---|---|---|
-| `lock(index, steps)` by the holder | extend: `reserved += steps` | — |
-| `lock(index, steps)` by anyone else | revert `StepLock__Locked(holder, reserved)` | new lock, if no lock is recorded and no public batch is pending |
-| `authorize` for the holder | cap `reserved`; lock ends; `publicBatchRequired = true` | — |
-| `authorize` for anyone else | revert `StepLock__Locked(holder, reserved)` | cap `type(uint256).max`; ends a recorded (lapsed) lock; clears `publicBatchRequired` |
+| transfer to the gate by the holder | extend: `reserved += Σ amounts`, all escrowed, nothing burned | — |
+| transfer to the gate by anyone else | revert `StepLock__Locked(holder, reserved)` (the transfer reverts) | new lock, if no lock is recorded and no public batch is pending: one NFT of `ids[0]` burned, the rest escrowed |
+| `authorize` for the holder (claim) | cap `reserved`; `k - 1` escrow to `pendingBurn`, rest owed; lock ends; `publicBatchRequired = true`; `_settle()` | — |
+| `authorize` for anyone else | revert `StepLock__Locked(holder, reserved)` | cap `type(uint256).max`; a recorded (lapsed) lock ends and its whole escrow goes to `pendingBurn`; clears `publicBatchRequired`; `_settle()` |
 
-- `lock` burns `steps * NFTS_PER_STEP` (1, hardcoded) of `index` from **`msg.sender`**, after its
-  effects. NFTMinterV2's `burn(holder, ...)` checks no approval and no pause, so the gate takes no
-  holder / from argument anywhere; a third party's NFTs are never touched.
+- **The gate only ever burns from `address(this)`.** NFTMinterV2's `burn(holder, ...)` checks no
+  approval and no pause, so no function takes a holder / from address to burn from, and a third
+  party's NFTs are never touched (pinned for every entry point by
+  `test_Security_everyEntryPoint_thirdPartiesUntouched`). Before story 043 the rule was "only ever
+  from `msg.sender`"; the gate now burns only NFTs that were already transferred to it.
 - Every reservation (new or extended) must be `<= maxReservedSteps` and `< maxFreePerBatch` (read
-  live from the minter), and must be live at birth: `lock` reverts `StepLock__WouldBeLapsed` rather
-  than burn into a lock the pot has already passed.
-- There is no escrow and no refund. Minting early forfeits the undelivered steps; never claiming
-  forfeits the burned NFTs (the steps go to the public at lapse). A holder batch that reverts
-  (`NoDiscountAvailable` below one step, `TotalMismatch`, ...) rolls back the gate's claim, so the
-  lock survives.
+  live from the minter), and must be live at birth: the hook reverts `StepLock__WouldBeLapsed`
+  rather than escrow into a lock the pot has already passed. Any revert in the hook reverts the
+  holder's transfer, so a refused lock never strands NFTs.
+- Minting early ends the lock: the holder pays one NFT per free NFT delivered and the undelivered
+  steps' NFTs are refunded (§11.6), but the undelivered steps themselves are forfeit to the public.
+  A holder batch that reverts (`NoDiscountAvailable` below one step, `TotalMismatch`, ...) rolls back
+  the gate's claim and its accounting, so the lock and its escrow survive.
 - At a (metered) lapse the public, the former holder included, may mint the whole pot (accepted
-  natural sniping race, see above).
-- `clearLock()` (owner) ends a recorded lock, live or lapsed, with no refund, and sets
+  natural sniping race, see above), and the lapsed lock's **whole escrow is forfeited and burned**.
+- `clearLock()` (owner) ends a recorded lock, live or lapsed, **refunds its escrow** to the holder
+  (owed, collected with `withdraw`; the compulsory NFT stays burned) and sets
   `publicBatchRequired`.
 
 ### 11.2 Gap rule (D2)
@@ -1331,13 +1342,13 @@ former holder's own batch counts as public.
 
 This does **not** stop a holder from claiming and relocking in one transaction: a contract can
 claim, top the raw pot up so its own next batch is public, run that "public" batch and then
-`lock()` again, all atomically. That is audit run 29 **L-01 (`pns29l1`), open and not fixed by
+lock again, all atomically. That is audit run 29 **L-01 (`pns29l1`), open and not fixed by
 story 038**; closing it needs caller/block separation in the gate. Earlier text here claimed the
 opposite, which was false.
 
 ### 11.3 `enable()` guard (§6, D8)
 
-`enabled` is false at deploy and `lock` reverts `StepLock__NotEnabled` until the owner calls
+`enabled` is false at deploy and every lock (transfer to the gate) reverts `StepLock__NotEnabled` until the owner calls
 `enable()`, which reverts unless, over the accepted indices' `configs(i).price`:
 
 - at least one index is accepted (`StepLock__NoAcceptedIndices`);
@@ -1350,22 +1361,23 @@ opposite, which was false.
 
 The protocol NFTs are priced in USDC (6 dp) and the step in USDS (18 dp), hence the `1e12`
 normalisation. The scale is a constant: re-pointing a protocol index to a dispatcher with other
-prime-token decimals would need a new gate. The price checks run only at `enable()`, never on
-`lock`; a `disable()` / `enable()` cycle re-checks. The active-gate check is the exception: it runs
-at `enable()` and on every `lock` (§11.4). `disable()` is never checked, so an unwired gate can
+prime-token decimals would need a new gate. The price checks run only at `enable()`, never on a
+lock; a `disable()` / `enable()` cycle re-checks. The active-gate check is the exception: it runs
+at `enable()` and on every lock (§11.4). `disable()` is never checked, so an unwired gate can
 always be switched off.
 
 ### 11.4 Admin state never bricks the minter
 
-`authorize` is minter-only and NOT gated by pause or `enabled`: pausing (PauserV2 hybrid, `lock`
-only) or disabling the gate stops new locks but keeps enforcing a live lock and lets every batch
-through otherwise. To stop all batches, pause the minter; to drop lock enforcement, `clearLock()` or
+`authorize` is minter-only and NOT gated by pause or `enabled`: pausing (PauserV2 hybrid, the
+receive hooks only, i.e. new locks and extensions) or disabling the gate stops new locks but keeps
+enforcing a live lock and lets every batch through otherwise. `settle()` and `withdraw()` are never
+paused either, so burns and refunds are never frozen. To stop all batches, pause the minter; to drop lock enforcement, `clearLock()` or
 `setLockGate(address(0))` on the minter.
 
 **Unset and repoint (story 039, audit run 29 M-01 `pns29m1`).** Before story 039 the gate never
 checked that the minter consults it: after `setLockGate(address(0))` or a repoint to a new gate, the
 old gate stayed enabled and kept burning NFTs for reservations nobody enforced, and the next public
-batch took the reserved steps. Now `lock()` reverts `StepLock__NotActiveGate(active)` unless
+batch took the reserved steps. Now a lock reverts `StepLock__NotActiveGate(active)` unless
 `minter.lockGate() == address(this)`, checked right after `enabled` (so `StepLock__NotEnabled` takes
 precedence) and before any state change or burn. An unset or repoint therefore makes the old gate
 refuse new locks on its own. `authorize` carries no such check: the minter only ever calls its active
@@ -1373,7 +1385,8 @@ gate.
 
 - **Good practice:** still `disable()` (or `pause()`) the old gate when unwiring it, so its own state
   says it is closed and front-ends reading `enabled()` / `paused()` stop offering it.
-- **Stale-lock caveat:** a lock the old gate recorded BEFORE the unset/repoint stays recorded there.
+- **Stale-lock caveat:** a lock the old gate recorded BEFORE the unset/repoint stays recorded there,
+  with its escrow.
   The new gate does not enforce it, so its holder's reservation is lost; and if the minter is later
   pointed BACK to the old gate, that record is enforced again (it may lock out the public, or lapse,
   against the pot at that time). Resolve any live lock first, through the holder's claim or
@@ -1381,12 +1394,100 @@ gate.
 
 ### 11.5 Parameters
 
-All owner parameters are constructor arguments (no silent defaults): accepted indices (rejecting
-0 and the step index), `maxReservedSteps` (below `maxFreePerBatch`; lowering it keeps an existing
-reservation but blocks extension), `maxPriceSpreadBps`. The plan's D1 values are 1/2/3, 10 and 10;
-the phStaging2 deploy scripts pass them. Runtime size in this repo's build (optimizer off): 11,335
-bytes after story 039's active-gate check (10,778 before); 8,050 bytes with
-`--optimize --optimizer-runs 10000 --via-ir`.
+All owner parameters are constructor arguments (no silent defaults): the ERC1155 `nftToken`
+(story 043; production passes the NFTMinterV2 address, since NFTMinterV2 is itself the ERC1155,
+and the phStaging2 deploy must assert `nftToken == nftMinter`; tests pass a separate mock), accepted
+indices (rejecting 0 and the step index), `maxReservedSteps` (below `maxFreePerBatch`; lowering it
+keeps an existing reservation but blocks extension), `maxPriceSpreadBps`. The plan's D1 values are
+1/2/3, 10 and 10; the phStaging2 deploy scripts pass them. Runtime size in this repo's build
+(optimizer off): 19,773 bytes after story 043's escrow (11,335 after story 039).
+
+### 11.6 Escrow, claim / lapse / clear accounting, settle, withdraw (story 043)
+
+**Why escrow, and why only a claim refunds.** Before story 043 a lock burned all `steps` NFTs at
+deposit: locking 10 and claiming when the pot held 2 burned 10 NFTs for 2 discounted ones. Escrow
+fixes that for the holder who claims. A lapse must NOT refund, though: if it did, a holder could lock
+the maximum for the cost of one NFT, let it lapse, and race the public for the whole `reserved + 1`
+pot, so lapsing would be strictly cheaper than claiming and protocol burns per lapse would fall from
+`n` to 1. With lapse-forfeit a lapse is the holder's worst outcome, so holders claim. Blocking other
+lockers still costs about one NFT per step the lock holds back.
+
+**Lock (receive hooks).** `onERC1155Received` / `onERC1155BatchReceived` (OZ `ERC1155Holder`,
+`whenNotPaused`, `nonReentrant`) route to one internal lock, in this order:
+
+1. `msg.sender == nftToken`, else `StepLock__WrongToken(msg.sender)`. Anyone can call a hook
+   directly with a forged `from`; this check is what stops a fake lock.
+2. `from != address(0)` (`StepLock__MintRejected`: a mint to the gate is never a lock) and
+   `operator == from` (`StepLock__OperatorNotHolder`: an approved operator, a marketplace or helper,
+   cannot lock someone else's NFTs). The holder is `from`.
+3. Every id accepted (`StepLock__IndexNotAccepted`), every amount non-zero and `Σ amounts > 0`
+   (`StepLock__ZeroSteps`).
+4. Story 037's admission sequence, unchanged: `enabled`, active gate (039), `sweepUnmetered` (041),
+   live/extend vs new (`Locked`, `LockRecorded`, `PublicBatchRequired`), `ExceedsMaxReserved`,
+   `ExceedsMaxFreePerBatch`, the `batchPotSteps` backstop (041/042), the metered `WouldBeLapsed`.
+5. Effects: the lock and the escrow.
+6. A **new** lock burns one NFT of `ids[0]` from the gate's own balance; this burn must succeed, or
+   the whole transfer reverts. The UI therefore chooses which index pays the compulsory burn. An
+   **extension** escrows everything and burns nothing.
+
+**Claim.** The holder's own `batchMint` delivers `k` free NFTs. In `authorize` the gate moves
+`k - 1` NFTs from escrow to `pendingBurn`, in **ascending index order** (EYE before SCX before FLX,
+so FLX, index 3, is burned last and refunded most), and the rest of the escrow to
+`owed[holder][id]`. With the compulsory NFT that makes exactly `k` burned. `LockClaimed(holder,
+reserved, potSteps, k, refunded)`.
+
+**k rule.** The minter never reports `free` back to the gate, so the gate reproduces it:
+`k = min(minter.batchPotSteps(), reserved, minter.maxFreePerBatch())`, read inside `authorize` (after
+the batch's sweep, flush and credit). The minter mints `free = min(potFree, maxFreePerBatch,
+lockCap = reserved)`, and `batchPotSteps()` is exactly the pot `potFree` is sized from: the metered
+pot with a streamer set (where it equals the `potSteps` argument, story 042) and the **raw** pot with
+no streamer (where the metered `potSteps` can be smaller than `potFree`). Including
+`maxFreePerBatch` covers the owner lowering it below a live reservation. The integration tests pin
+`k == free` in all three cases (`test_KPin_a/b/c_*`), so no no-streamer lock guard and no minter
+change was needed.
+
+**Lapse.** A public batch that ends a lapsed lock moves the **whole** escrow to `pendingBurn`
+(`LockLapsed(holder, reserved, potSteps, forfeited)`). Nothing is owed.
+
+**Clear.** `clearLock()` moves the whole escrow to `owed[holder]` (`LockCleared(holder, reserved,
+refunded)`): the holder did nothing wrong. The compulsory NFT stays burned.
+
+**Settle.** `authorize` only does accounting and then runs an internal `_settle()` that tries each
+pending index's `nftMinter.burn(address(this), id, amount)` in its own try/catch. Success zeroes it
+(`Settled(id, amount)`); failure leaves it pending (`BurnDeferred(id, amount)`), so a failing burn,
+e.g. the gate's burner right revoked, can never block a mint. It is deliberately NOT
+`try this.settle()`: `authorize` holds the reentrancy guard, so that self-call would always fail
+and be swallowed. `settle()` is the same routine, public, permissionless and idempotent (a no-op with
+nothing pending), and burns only the gate's own balance, so the caller has no influence over what is
+burned. Pending burns carry over: a lapse whose burn was deferred is burned by whichever later
+`authorize` or `settle()` succeeds first, e.g. inside the next holder's claim transaction. The loops
+are bounded by the distinct ids escrowed or pending (the small accepted set); an id stays pending
+even after it is un-accepted.
+
+**Withdraw.** `withdraw(ids)` pays `msg.sender` everything owed for `ids` in one
+`safeBatchTransferFrom` (owed zeroed and `totalOwed` decremented first; `StepLock__NothingOwed` when
+nothing is owed; a duplicated id pays once). It is **pull only**: no function ever pushes NFTs to a
+holder, because the receiver hook is attacker code. A holder contract whose hook reverts blocks only
+its own withdrawal. Hooks, `authorize`, `settle` and `withdraw` share one reentrancy guard.
+
+**Accounting and rescue.** For every id, at all times, `balanceOf(gate, id) == escrow + pendingBurn
++ totalOwed` (view `accounting(id)`; other views: `escrow()`, `escrowOf(id)`, `owed(holder, id)`,
+`pendingBurn(id)`, `pendingBurnIndices()`, `totalOwed(id)`). Pinned by the handler-based invariant
+suite `test/StepLockGateEscrowInvariant.t.sol` (per-id accounting; deposited == burned + escrow +
+pending + owed + withdrawn; a claim burns exactly the `free` it delivered and a lapse refunds
+nothing; no actor's balance moves except by their own transfers). There is **no NFT rescue of any
+kind**: every NFT the gate holds is escrow, pending burn or owed, and the hooks reject everything
+that is not a valid lock, so stray NFTs cannot arrive. `rescueERC20(token, to, amount)` (owner,
+`SafeERC20`) exists for stray ERC20s only and rejects `to == address(0)` and `to == owner()`.
+
+**Worked examples.** Lock 1: 1 burned. Lock 2, claim in period 1: 1 burned, 1 returned. Lock 4,
+claim in period 2: 2 burned, 2 returned. Lock 10 and lapse: 10 burned. A previous holder lapsed 5
+(its 4 forfeits deferred), you lock 7 and claim 7: your claim transaction's settle burns the old 4
+and your 6, 12 in total across both locks.
+
+**UI impact.** Locking is `nft.safeBatchTransferFrom(user, gate, ids, amounts, "")` (put the index
+that should pay the compulsory burn first) instead of `gate.lock(index, steps)`, plus
+`gate.withdraw(ids)` after an early claim or a `clearLock`.
 
 ## 12. NudgeStreamerV2 (story 038)
 
@@ -1425,7 +1526,7 @@ whoever triggers the settle.
   current token it is a no-op (story 041, guard (e)).
 - **The sweep (story 041, `pns30m1`).** Unmetered pot `balance - pendingBuyUSDC - metered` of at
   least `SWEEP_FLOOR_USDC` (story 042: 1 USDC raw; was one step) is deposited into this streamer with `collectNudge(minter, discountToken, excess)`
-  by `sweepUnmetered()` (at `batchMint` entry, at the start of `StepLockGate.lock`, or by anyone).
+  by `sweepUnmetered()` (at `batchMint` entry, at the start of every `StepLockGate` lock, or by anyone).
   `collectNudge`'s own settle pays the minter first and advances `totalStreamed`, which the minter
   credits before and after the deposit, so nothing is double-counted. The sweep reads the new
   `streams(minter, token)` getter (story 040) to skip an unregistered stream rather than revert.
