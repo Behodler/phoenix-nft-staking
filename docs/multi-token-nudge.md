@@ -1329,9 +1329,11 @@ guard → streamer guard; nothing calls back into the gate.
   the gate's claim and its accounting, so the lock and its escrow survive.
 - At a (metered) lapse the public, the former holder included, may mint the whole pot (accepted
   natural sniping race, see above), and the lapsed lock's **whole escrow is forfeited and burned**.
-- `clearLock()` (owner) ends a recorded lock, live or lapsed, **refunds its escrow** to the holder
-  (owed, collected with `withdraw`; the compulsory NFT stays burned) and sets
-  `publicBatchRequired`.
+- `clearLock()` (owner) ends a recorded lock and sets `publicBatchRequired`. A **live** lock
+  (`potSteps() <= reserved`) **refunds its escrow** to the holder (owed, collected with `withdraw`;
+  the compulsory NFT stays burned). A **lapsed** lock (`potSteps() > reserved`) **forfeits** its
+  whole escrow, exactly as a public batch would (story 044). A lapse refunds nothing, whether a
+  public batch or `clearLock` ends it.
 
 ### 11.2 Gap rule (D2)
 
@@ -1400,7 +1402,8 @@ and the phStaging2 deploy must assert `nftToken == nftMinter`; tests pass a sepa
 indices (rejecting 0 and the step index), `maxReservedSteps` (below `maxFreePerBatch`; lowering it
 keeps an existing reservation but blocks extension), `maxPriceSpreadBps`. The plan's D1 values are
 1/2/3, 10 and 10; the phStaging2 deploy scripts pass them. Runtime size in this repo's build
-(optimizer off): 19,773 bytes after story 043's escrow (11,335 after story 039).
+(optimizer off): 20,291 bytes after story 044's lapsed-clear forfeit (19,773 after story 043's
+escrow, 11,335 after story 039).
 
 ### 11.6 Escrow, claim / lapse / clear accounting, settle, withdraw (story 043)
 
@@ -1410,7 +1413,9 @@ fixes that for the holder who claims. A lapse must NOT refund, though: if it did
 the maximum for the cost of one NFT, let it lapse, and race the public for the whole `reserved + 1`
 pot, so lapsing would be strictly cheaper than claiming and protocol burns per lapse would fall from
 `n` to 1. With lapse-forfeit a lapse is the holder's worst outcome, so holders claim. Blocking other
-lockers still costs about one NFT per step the lock holds back.
+lockers still costs about one NFT per step the lock holds back. A lapse refunds nothing, whether a
+public batch or `clearLock` ends it (story 044): otherwise an owner clear of a lapsed lock would
+hand the holder the refund the lapse already took away.
 
 **Lock (receive hooks).** `onERC1155Received` / `onERC1155BatchReceived` (OZ `ERC1155Holder`,
 `whenNotPaused`, `nonReentrant`) route to one internal lock, in this order:
@@ -1449,8 +1454,17 @@ change was needed.
 **Lapse.** A public batch that ends a lapsed lock moves the **whole** escrow to `pendingBurn`
 (`LockLapsed(holder, reserved, potSteps, forfeited)`). Nothing is owed.
 
-**Clear.** `clearLock()` moves the whole escrow to `owed[holder]` (`LockCleared(holder, reserved,
-refunded)`): the holder did nothing wrong. The compulsory NFT stays burned.
+**Clear.** `clearLock()` reads `minter.potSteps()` and uses the same live/lapsed test as
+`lockInfo()` and the hooks (`potSteps == reserved` is live). A **live** lock: the whole escrow moves
+to `owed[holder]` (`LockCleared(holder, reserved, refunded)`), since the holder did nothing wrong. The
+compulsory NFT stays burned. A **lapsed** lock forfeits, as a lapse by public batch does (story
+044). The whole escrow moves to `pendingBurn`, the gate emits `LockLapsed(holder, reserved,
+potSteps, forfeited)` and then `LockCleared(holder, reserved, 0)`, and `_settle()` tries the burns in
+the same transaction. A failed burn stays pending (`BurnDeferred`) for `settle()`, and the clear
+never reverts on it. If `minter.potSteps()` itself reverts, the lock is treated as lapsed
+(protocol-favouring) and `LockLapsed` reports `potSteps` 0, so a broken minter view cannot brick the
+owner's lever. `clearLock` is `nonReentrant` (shared guard). Both branches set
+`publicBatchRequired`. No event signature changed.
 
 **Settle.** `authorize` only does accounting and then runs an internal `_settle()` that tries each
 pending index's `nftMinter.burn(address(this), id, amount)` in its own try/catch. Success zeroes it
@@ -1487,7 +1501,8 @@ and your 6, 12 in total across both locks.
 
 **UI impact.** Locking is `nft.safeBatchTransferFrom(user, gate, ids, amounts, "")` (put the index
 that should pay the compulsory burn first) instead of `gate.lock(index, steps)`, plus
-`gate.withdraw(ids)` after an early claim or a `clearLock`.
+`gate.withdraw(ids)` after an early claim or a `clearLock` of a live lock (a lapsed lock that is
+cleared owes nothing: it shows `LockLapsed` then `LockCleared(..., 0)`).
 
 ## 12. NudgeStreamerV2 (story 038)
 
