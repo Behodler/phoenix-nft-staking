@@ -1102,13 +1102,146 @@ contract StepLockGateTest is Test {
         assertEq(nft.balanceOf(alice, 2), 20);
     }
 
-    function test_ClearLock_endsLapsedLock_refunds() public {
+    /// Story 044: only a claim refunds; a lapse forfeits, whether a public batch or `clearLock`
+    /// ends it. A lapsed lock that the owner clears burns its whole escrow.
+    function test_ClearLock_lapsedLock_forfeitsEscrow() public {
+        _enable();
+        _lock(alice, 1, 3); // reserved 3: 1 compulsory burned, 2 in escrow
+        batch.setPotSteps(5);
+
+        vm.expectEmit(address(gate));
+        emit LockLapsed(alice, 3, 5, 2);
+        vm.expectEmit(address(gate));
+        emit LockCleared(alice, 3, 0);
+        vm.expectEmit(address(gate));
+        emit Settled(1, 2);
+        vm.prank(owner);
+        gate.clearLock();
+
+        (address holder,) = _lockState();
+        assertEq(holder, address(0));
+        assertEq(gate.owed(alice, 1), 0, "a lapse refunds nothing");
+        assertEq(gate.totalOwed(1), 0);
+        assertEq(gate.pendingBurn(1), 0, "forfeit burned in the clear tx");
+        assertEq(_burned(1), 3, "all 3 burned in total");
+        assertEq(nft.balanceOf(address(gate), 1), 0);
+        assertEq(_escrowTotal(), 0);
+        assertTrue(gate.publicBatchRequired());
+        _assertAccounting("lapsed clear");
+    }
+
+    /// Boundary: `potSteps == reserved` is live (refund), as in `lockInfo` / `_admit` / `authorize`.
+    function test_ClearLock_boundary_potEqualsReserved_refunds() public {
+        _enable();
+        _lock(alice, 1, 3);
+        batch.setPotSteps(3);
+        (,, bool live) = gate.lockInfo();
+        assertTrue(live);
+
+        vm.expectEmit(address(gate));
+        emit LockCleared(alice, 3, 2);
+        vm.prank(owner);
+        gate.clearLock();
+        assertEq(gate.owed(alice, 1), 2, "live lock refunded");
+        assertEq(gate.totalOwed(1), 2);
+        assertEq(_burned(1), 1, "only the compulsory NFT burned");
+        assertTrue(gate.publicBatchRequired());
+        _assertAccounting("boundary live");
+    }
+
+    /// Boundary: `potSteps == reserved + 1` has lapsed (forfeit).
+    function test_ClearLock_boundary_potReservedPlusOne_forfeits() public {
+        _enable();
+        _lock(alice, 1, 3);
+        batch.setPotSteps(4);
+        (,, bool live) = gate.lockInfo();
+        assertFalse(live);
+
+        vm.expectEmit(address(gate));
+        emit LockLapsed(alice, 3, 4, 2);
+        vm.expectEmit(address(gate));
+        emit LockCleared(alice, 3, 0);
+        vm.prank(owner);
+        gate.clearLock();
+        assertEq(gate.owed(alice, 1), 0, "lapsed lock forfeited");
+        assertEq(gate.totalOwed(1), 0);
+        assertEq(_burned(1), 3);
+        assertTrue(gate.publicBatchRequired());
+        _assertAccounting("boundary lapsed");
+    }
+
+    /// A lapsed clear whose burn fails: the forfeit stays pending (`BurnDeferred`), clearLock does
+    /// not revert, nothing is owed, and a later `settle()` burns it.
+    function test_ClearLock_lapsed_burnDeferred_thenSettle() public {
+        _enable();
+        _lock(alice, 1, 3);
+        batch.setPotSteps(5);
+        nftMinter.setAuthorizedBurner(address(gate), false);
+
+        vm.expectEmit(address(gate));
+        emit LockLapsed(alice, 3, 5, 2);
+        vm.expectEmit(address(gate));
+        emit LockCleared(alice, 3, 0);
+        vm.expectEmit(address(gate));
+        emit BurnDeferred(1, 2);
+        vm.prank(owner);
+        gate.clearLock();
+
+        assertEq(gate.pendingBurn(1), 2, "forfeit pending");
+        assertEq(gate.owed(alice, 1), 0);
+        assertEq(gate.totalOwed(1), 0);
+        _assertAccounting("deferred clear");
+
+        nftMinter.setAuthorizedBurner(address(gate), true);
+        vm.expectEmit(address(gate));
+        emit Settled(1, 2);
+        gate.settle();
+        assertEq(gate.pendingBurn(1), 0);
+        assertEq(_burned(1), 3);
+        _assertAccounting("settled");
+    }
+
+    /// `minter.potSteps()` reverting must not brick the owner's lever: the lock is treated as
+    /// lapsed (forfeit, protocol-favouring) and `LockLapsed` reports potSteps 0.
+    function test_ClearLock_potStepsReverts_forfeits_doesNotRevert() public {
+        _enable();
+        _lock(alice, 1, 3);
+        vm.mockCallRevert(address(batch), abi.encodeWithSelector(IStepLockMinter.potSteps.selector), "pot down");
+
+        vm.expectEmit(address(gate));
+        emit LockLapsed(alice, 3, 0, 2);
+        vm.expectEmit(address(gate));
+        emit LockCleared(alice, 3, 0);
+        vm.prank(owner);
+        gate.clearLock();
+        vm.clearMockedCalls();
+
+        (address holder,) = _lockState();
+        assertEq(holder, address(0));
+        assertEq(gate.owed(alice, 1), 0);
+        assertEq(gate.totalOwed(1), 0);
+        assertEq(_burned(1), 3);
+        assertTrue(gate.publicBatchRequired());
+        _assertAccounting("pot revert");
+    }
+
+    /// The gap rule still holds after a lapsed clear: a public batch must happen before a new lock.
+    function test_ClearLock_lapsed_gapRule_thenNewLock() public {
         _enable();
         _lock(alice, 1, 3);
         batch.setPotSteps(5);
         vm.prank(owner);
         gate.clearLock();
-        assertEq(gate.owed(alice, 1), 2);
+        batch.setPotSteps(0);
+        vm.prank(bob);
+        vm.expectRevert(StepLockGate.StepLock__PublicBatchRequired.selector);
+        nft.safeTransferFrom(bob, address(gate), 2, 2, "");
+        assertEq(_authorize(carol, 0), type(uint256).max);
+        _lock(bob, 2, 2);
+        (address holder, uint256 reserved) = _lockState();
+        assertEq(holder, bob);
+        assertEq(reserved, 2);
+        _assertAccounting("gap");
     }
 
     // =====================================================================

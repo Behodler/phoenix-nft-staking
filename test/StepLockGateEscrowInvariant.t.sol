@@ -44,6 +44,9 @@ contract StepLockEscrowHandler is Test {
     uint256 public claims;
     uint256 public lapses;
     uint256 public locks;
+    uint256 public lapsedClears;
+    uint256 public liveClears;
+    uint256 public clearViolations;
 
     constructor(Refs memory refs, address[] memory actors_, address[] memory bonus, uint256[] memory zeroMins) {
         r = refs;
@@ -209,9 +212,27 @@ contract StepLockEscrowHandler is Test {
         } catch {}
     }
 
+    /// @dev Story 044: snapshot lapsed-ness before the call. A lapsed clear must forfeit the
+    ///      whole escrow and refund nothing (counted into `lapseViolations`, invariant 3); a live
+    ///      clear refunds the whole escrow and burns nothing more.
     function clearLock() external {
+        (address h,, bool live) = r.gate.lockInfo();
+        uint256 escrowBefore = _escrowAll();
+        uint256 owedBefore = _owedOf(h);
+        uint256 consumedBefore = _burnedAll() + _pendingAll();
         vm.prank(r.owner);
-        try r.gate.clearLock() {} catch {}
+        try r.gate.clearLock() {
+            uint256 consumed = _burnedAll() + _pendingAll() - consumedBefore;
+            if (h != address(0) && !live) {
+                ++lapsedClears;
+                if (_owedOf(h) != owedBefore) ++lapseViolations;
+                if (consumed != escrowBefore) ++lapseViolations;
+            } else if (h != address(0)) {
+                ++liveClears;
+                if (_owedOf(h) - owedBefore != escrowBefore) ++clearViolations;
+                if (consumed != 0) ++clearViolations;
+            }
+        } catch {}
     }
 
     function toggleBurner() external {
@@ -222,7 +243,8 @@ contract StepLockEscrowHandler is Test {
 /// @title StepLockGate — escrow invariants (story 043)
 /// @notice (1) per id, `balanceOf(gate) == escrow + pendingBurn + totalOwed`;
 ///         (2) deposited == burned + escrow + pending + owed + withdrawn;
-///         (3) a claim never burns more than the `free` it delivered, and a lapse refunds nothing;
+///         (3) a claim never burns more than the `free` it delivered, and a lapse refunds nothing,
+///             whether a public batch or `clearLock` ends it (story 044);
 ///         (4) no actor's balance ever decreases except by their own transfers into the gate.
 /// forge-config: default.invariant.runs = 48
 /// forge-config: default.invariant.depth = 60
@@ -277,7 +299,8 @@ contract StepLockGateEscrowInvariantTest is StepLockGateIntegrationFixture {
 
     function invariant_3_claimAndLapseAccounting() public view {
         assertEq(handler.claimViolations(), 0, "a claim burns exactly its free, never more");
-        assertEq(handler.lapseViolations(), 0, "a lapse forfeits all and refunds nothing");
+        assertEq(handler.lapseViolations(), 0, "a lapse forfeits all and refunds nothing (batch or clearLock)");
+        assertEq(handler.clearViolations(), 0, "clearLock of a live lock refunds the whole escrow");
     }
 
     function invariant_4_balancesMoveOnlyByOwnTransfers() public view {

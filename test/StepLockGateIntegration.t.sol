@@ -757,6 +757,45 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
         _assertGateAccounting("lapsed");
     }
 
+    /// @dev Story 044: a lapsed lock that the OWNER clears forfeits exactly as a public batch would.
+    ///      Nothing is owed, the escrow is burned in the clear tx, and the gap rule still applies:
+    ///      a new holder can lock only after a public batch.
+    function test_ClearLock_lapsedLock_forfeits_thenGapRule_newHolder() public {
+        _lock(holder, 1, 3);
+        _streamPot(4 * P0_USDC);
+        assertEq(batch.potSteps(), 4, "lapsed: 4 > 3");
+        (,, bool live) = _lockState();
+        assertFalse(live);
+
+        vm.expectEmit(address(gate));
+        emit LockLapsed(holder, 3, 4, 2);
+        vm.prank(owner);
+        gate.clearLock();
+
+        assertEq(gate.owed(holder, 1), 0, "a lapse refunds nothing, clearLock included");
+        assertEq(gate.totalOwed(1), 0);
+        assertEq(gate.pendingBurn(1), 0);
+        assertEq(_burnedOf(1), 3, "the whole lock burned");
+        assertEq(nft.balanceOf(address(gate), 1), 0);
+        assertTrue(gate.publicBatchRequired());
+        _assertGateAccounting("lapsed clear");
+
+        vm.prank(other);
+        vm.expectRevert(StepLockGate.StepLock__PublicBatchRequired.selector);
+        nft.safeTransferFrom(other, address(gate), 2, 2, "");
+
+        (, uint256 free,) = _batchAs(other); // public batch: the whole pot
+        assertEq(free, 4);
+        assertFalse(gate.publicBatchRequired());
+
+        _lock(other, 2, 2);
+        (address h, uint256 reserved, bool liveNew) = _lockState();
+        assertEq(h, other, "new holder after the public batch");
+        assertEq(reserved, 2);
+        assertTrue(liveNew);
+        _assertGateAccounting("new lock");
+    }
+
     /// @dev k pin (a): streamer set; k equals `batchMint`'s returned `free`.
     function test_KPin_a_streamerSet_kEqualsFree() public {
         _lock(holder, 2, 6);
