@@ -1201,28 +1201,106 @@ contract StepLockGateTest is Test {
         _assertAccounting("settled");
     }
 
-    /// `minter.potSteps()` reverting must not brick the owner's lever: the lock is treated as
-    /// lapsed (forfeit, protocol-favouring) and `LockLapsed` reports potSteps 0.
-    function test_ClearLock_potStepsReverts_forfeits_doesNotRevert() public {
+    /// Story 045 (human ruling 2026-12-01, refund-on-revert; audit pns35l1 / pns35f1): a reverting
+    /// `minter.potSteps()` must not brick the owner's lever, and an unknown lapse refunds.
+    function test_ClearLock_potStepsReverts_refunds_doesNotRevert() public {
         _enable();
         _lock(alice, 1, 3);
+        batch.setPotSteps(5); // lapsed by the figure, but the view will revert
         vm.mockCallRevert(address(batch), abi.encodeWithSelector(IStepLockMinter.potSteps.selector), "pot down");
 
         vm.expectEmit(address(gate));
-        emit LockLapsed(alice, 3, 0, 2);
-        vm.expectEmit(address(gate));
-        emit LockCleared(alice, 3, 0);
+        emit LockCleared(alice, 3, 2);
         vm.prank(owner);
         gate.clearLock();
         vm.clearMockedCalls();
 
         (address holder,) = _lockState();
         assertEq(holder, address(0));
-        assertEq(gate.owed(alice, 1), 0);
-        assertEq(gate.totalOwed(1), 0);
-        assertEq(_burned(1), 3);
+        assertEq(gate.owed(alice, 1), 2, "refund on revert");
+        assertEq(gate.totalOwed(1), 2);
+        assertEq(_burned(1), 1, "only the compulsory NFT burned");
         assertTrue(gate.publicBatchRequired());
         _assertAccounting("pot revert");
+    }
+
+    /// Story 045: a lapsed lock forfeits on `clearLock` only when the holder COULD have claimed.
+    /// Each precondition failing on its own refunds the whole escrow.
+    function _assertLapsedClearRefunds(string memory label) internal {
+        vm.expectEmit(address(gate));
+        emit LockCleared(alice, 3, 2);
+        vm.prank(owner);
+        gate.clearLock();
+        (address holder,) = _lockState();
+        assertEq(holder, address(0), label);
+        assertEq(gate.owed(alice, 1), 2, label);
+        assertEq(gate.totalOwed(1), 2, label);
+        assertEq(gate.pendingBurn(1), 0, label);
+        assertEq(_burned(1), 1, label);
+        assertTrue(gate.publicBatchRequired(), label);
+        _assertAccounting(label);
+    }
+
+    function test_ClearLock_lapsed_minterPaused_refunds() public {
+        _enable();
+        _lock(alice, 1, 3);
+        batch.setPotSteps(5);
+        batch.setPaused(true);
+        _assertLapsedClearRefunds("minter paused");
+    }
+
+    function test_ClearLock_lapsed_unwired_refunds() public {
+        _enable();
+        _lock(alice, 1, 3);
+        batch.setPotSteps(5);
+        batch.setLockGate(address(0));
+        _assertLapsedClearRefunds("unwired");
+    }
+
+    function test_ClearLock_lapsed_repointed_refunds() public {
+        _enable();
+        _lock(alice, 1, 3);
+        batch.setPotSteps(5);
+        batch.setLockGate(makeAddr("otherGate"));
+        _assertLapsedClearRefunds("repointed");
+    }
+
+    function test_ClearLock_lapsed_nftMinterPaused_refunds() public {
+        _enable();
+        _lock(alice, 1, 3);
+        batch.setPotSteps(5);
+        nftMinter.setPaused(true);
+        _assertLapsedClearRefunds("nftMinter paused");
+    }
+
+    /// The sentinel 0 (`potSteps()` not computable) reads as live and refunds, unchanged (pns29l2
+    /// deliberately untouched).
+    function test_ClearLock_potStepsSentinelZero_refunds() public {
+        _enable();
+        _lock(alice, 1, 3);
+        batch.setPotSteps(0);
+        _assertLapsedClearRefunds("sentinel 0");
+    }
+
+    /// All forfeit preconditions met (view succeeded and `> reserved`, minter unpaused, gate wired,
+    /// NFTMinterV2 unpaused): the lapsed lock forfeits.
+    function test_ClearLock_allForfeitConditionsMet_forfeits() public {
+        _enable();
+        _lock(alice, 1, 3);
+        batch.setPotSteps(4);
+        assertFalse(batch.paused());
+        assertEq(batch.lockGate(), address(gate));
+        assertFalse(nftMinter.paused());
+
+        vm.expectEmit(address(gate));
+        emit LockLapsed(alice, 3, 4, 2);
+        vm.expectEmit(address(gate));
+        emit LockCleared(alice, 3, 0);
+        vm.prank(owner);
+        gate.clearLock();
+        assertEq(gate.owed(alice, 1), 0, "forfeit");
+        assertEq(_burned(1), 3);
+        _assertAccounting("all conditions met");
     }
 
     /// The gap rule still holds after a lapsed clear: a public batch must happen before a new lock.
