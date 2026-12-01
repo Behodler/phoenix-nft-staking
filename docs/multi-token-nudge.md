@@ -1171,10 +1171,13 @@ Runtime size under phStaging2's build profile (solc 0.8.20, optimizer on, 10,000
 story 041's sweep (`sweepUnmetered`, the shared sweep predicate, the sweep-modelling previews and the
 `rawPotSteps` view)**, and **23,047 bytes after story 042** (`SWEEP_FLOOR_USDC`, metered batch
 sizing, `_sizingPotUSDCView`, `batchPotSteps` replacing `rawPotSteps`, unmetered-first rescue),
-against the EIP-170 limit of 24,576 (1,529 bytes of margin; the predecessor
-measures 19,258 with the same command). `NudgeStreamerV2` measured 3,291 bytes at story 038 (V1:
-3,211) and 4,523 bytes after story 040's restart minimum and rescues. `StepLockGate` measures 8,600
-bytes. Measured with `forge build --sizes --optimize --optimizer-runs 10000 --via-ir`. This repo's
+and **24,140 bytes after story 045** (pause-aware metering: try/catch credit in `pause()`,
+fail-closed settle in `unpause()`, `BatchMint__UnpauseSettleFailed`), against the EIP-170 limit of
+24,576 (**436 bytes of margin**, down from 1,529: the next change to this minter must budget for it;
+the predecessor measures 19,258 with the same command). `NudgeStreamerV2` measured 3,291 bytes at story 038 (V1:
+3,211) and 4,523 bytes after story 040's restart minimum and rescues. `StepLockGate` measured 8,600
+bytes before the story 043 escrow rework, and **16,117 bytes after story 045** (the first deploy-profile
+figure since 043/044; 8,459 bytes of margin). Measured with `forge build --sizes --optimize --optimizer-runs 10000 --via-ir`. This repo's
 own `foundry.toml` stays on legacy codegen with the optimizer off.
 
 ### 10.6 Batch sizing: the metered pot (story 042)
@@ -1208,6 +1211,9 @@ batch took the whole bonus basket. Story 042 is the full fix (owner rulings 2026
   SWEEP_FLOOR_USDC` after every batch and sweep). `rescueERC20` on the discount token spends the
   UNMETERED part first (`_debitStreamed(amount > U ? amount - U : 0)`, `U = unreserved -
   metered`), so dust can be rescued without eating metered value or resetting lapse progress.
+  Story 045: USDC delivered while the minter is paused is never metered (§11.4), so until the next
+  sweep returns it to the stream it is UNMETERED raw balance and is the first thing a discount-token
+  `rescueERC20` spends (no code change; operational rule: never rescue to the owner EOA).
 - **Accepted:** dust transfers can force an extra sweep / `collectNudge` per action (gas grief,
   owner ruling 2026-11-28). No-streamer mode keeps raw semantics, so never hold a bonus basket
   with `nudgeStreamer == 0`.
@@ -1332,8 +1338,15 @@ guard → streamer guard; nothing calls back into the gate.
 - `clearLock()` (owner) ends a recorded lock and sets `publicBatchRequired`. A **live** lock
   (`potSteps() <= reserved`) **refunds its escrow** to the holder (owed, collected with `withdraw`;
   the compulsory NFT stays burned). A **lapsed** lock (`potSteps() > reserved`) **forfeits** its
-  whole escrow, exactly as a public batch would (story 044). A lapse refunds nothing, whether a
-  public batch or `clearLock` ends it.
+  whole escrow, exactly as a public batch would (story 044), but only when the holder could have
+  claimed (story 045, below).
+- **Could-have-claimed rule (story 045, human ruling 2026-12-01).** Escrow is forfeited only when the
+  lapse is PROVEN and the holder COULD have claimed; anything unknown or blocked refunds. On the batch
+  path a minter pause **freezes the lapse figure** (§11.4), so time spent paused can never lapse a
+  lock: a lock live at the pause is live at the unpause, and the holder's first post-unpause batch
+  is a claim. On the clear path `clearLock()` forfeits only when `minter.potSteps()` succeeds and is
+  `> reserved`, `!minter.paused()`, `minter.lockGate() == address(this)` and `!nftMinter.paused()`;
+  otherwise it refunds (§11.6). Audit pns29l4, pns35l1, pns35f1, pns31l1 (clear path).
 
 ### 11.2 Gap rule (D2)
 
@@ -1372,9 +1385,44 @@ always be switched off.
 
 `authorize` is minter-only and NOT gated by pause or `enabled`: pausing (PauserV2 hybrid, the
 receive hooks only, i.e. new locks and extensions) or disabling the gate stops new locks but keeps
-enforcing a live lock and lets every batch through otherwise. `settle()` and `withdraw()` are never
-paused either, so burns and refunds are never frozen. To stop all batches, pause the minter; to drop lock enforcement, `clearLock()` or
-`setLockGate(address(0))` on the minter.
+enforcing a live lock and lets every batch through otherwise. `settle()` and `withdraw()` are not
+paused by the gate's own pause. To stop all batches, pause the minter; to drop lock enforcement,
+`clearLock()` or `setLockGate(address(0))` on the minter.
+
+**Minter pause freezes the lapse (story 045, audit pns29l4).** `batchMint` is `whenNotPaused`, but
+`NudgeStreamerV2` keeps metering into the pot during a minter pause, and PauserV2's `pause()` is
+permissionless for a 1000 EYE burn. Before story 045 anyone could therefore pause the minter, wait
+for the stream to pass a live reservation, and have the first post-unpause batch (or an owner
+`clearLock`) forfeit an innocent holder's escrow. Now:
+
+- `pause()` first credits pre-pause delivery (flush the discount-token stream, credit
+  `totalStreamed`), each call in its own try/catch, so `pause()` can never revert because of the
+  streamer (PauserV2 does not catch a `pause()` failure). A skipped credit (streamer revert, gas
+  starvation by the caller of `PauserV2.pause()`) leaves that delivery unmetered: the lapse figure
+  only gets lower, which favours the holder (and delays the public subsidy; accepted).
+- While paused, `_creditStreamed()` advances the checkpoint WITHOUT crediting, and the metered view
+  is `(streamedPotUSDC, 0)`. So `potSteps()`, `batchPotSteps()` and the `previewBatchFor` gate input
+  are constant through the pause, whatever third parties do (`collectNudge`, `sweepUnmetered`,
+  `rescueFromStream`, `setNudgeStreamer`, `setDiscountToken`, `rescueERC20` all keep the accounting
+  consistent: nothing delivered while paused is ever metered).
+- `unpause()` settles the paused-period stream to the minter (`pullPendingStream`) and re-checkpoints
+  to `totalStreamed` without crediting; settling first keeps `totalStreamed >= checkpoint`. Metering
+  resumes from that moment. The paused-period USDC is unmetered raw balance, which the next
+  `sweepUnmetered` (>= 1 USDC, run by every `batchMint` and lock) returns to the stream, restarting its
+  window: delayed, not lost. If either call fails, `unpause()` reverts
+  `BatchMint__UnpauseSettleFailed` (fail closed: PauserV2's try/catch emits `UnpauseFailed` and the
+  minter stays paused), because unpausing over an un-settled paused-period stream would let the next
+  batch credit it. Recovery: the owner repoints or unsets `nudgeStreamer` while paused, then unpauses.
+- No new storage: everything keys off OZ `paused()`.
+- **Residual (not covered on the batch path).** An NFTMinterV2 pause, a per-index `disabled` flag or a
+  dispatcher pause also blocks `batchMint`, but the Lockable minter never observes those transitions,
+  so the lapse figure keeps rising through them and the first post-resume public batch can still
+  forfeit. `clearLock()` refunds while `nftMinter.paused()` (covered); `disabled` and dispatcher
+  pauses are not. **Safe config:** PauserV2 must pause the Lockable minter together with NFTMinterV2
+  and the dispatchers, so any operational halt also freezes the lapse. Transition hooks in contracts
+  this repo does not own were rejected; an evaluation-time `INFTMinterV2.paused()` check in the
+  credit path was not added (it cannot recover the interval already spent paused, so it would only
+  half-fix the case and costs bytes in a minter near EIP-170).
 
 **Unset and repoint (story 039, audit run 29 M-01 `pns29m1`).** Before story 039 the gate never
 checked that the minter consults it: after `setLockGate(address(0))` or a repoint to a new gate, the
@@ -1392,7 +1440,9 @@ gate.
   The new gate does not enforce it, so its holder's reservation is lost; and if the minter is later
   pointed BACK to the old gate, that record is enforced again (it may lock out the public, or lapse,
   against the pot at that time). Resolve any live lock first, through the holder's claim or
-  `clearLock()`, before unwiring a gate.
+  `clearLock()`, before unwiring a gate. Story 045 (pns31l1, clear path): `clearLock()` of a stale
+  lock on a gate the minter no longer consults always REFUNDS, since the holder cannot claim through
+  it.
 
 ### 11.5 Parameters
 
@@ -1402,8 +1452,9 @@ and the phStaging2 deploy must assert `nftToken == nftMinter`; tests pass a sepa
 indices (rejecting 0 and the step index), `maxReservedSteps` (below `maxFreePerBatch`; lowering it
 keeps an existing reservation but blocks extension), `maxPriceSpreadBps`. The plan's D1 values are
 1/2/3, 10 and 10; the phStaging2 deploy scripts pass them. Runtime size in this repo's build
-(optimizer off): 20,291 bytes after story 044's lapsed-clear forfeit (19,773 after story 043's
-escrow, 11,335 after story 039).
+(optimizer off): 20,825 bytes after story 045 (20,291 after story 044's lapsed-clear forfeit, 19,773 after story 043's
+escrow, 11,335 after story 039). Deploy profile (optimizer on, 10,000 runs, via_ir): 16,117 bytes
+after story 045 (§10.5).
 
 ### 11.6 Escrow, claim / lapse / clear accounting, settle, withdraw (story 043)
 
@@ -1454,17 +1505,28 @@ change was needed.
 **Lapse.** A public batch that ends a lapsed lock moves the **whole** escrow to `pendingBurn`
 (`LockLapsed(holder, reserved, potSteps, forfeited)`). Nothing is owed.
 
-**Clear.** `clearLock()` reads `minter.potSteps()` and uses the same live/lapsed test as
-`lockInfo()` and the hooks (`potSteps == reserved` is live). A **live** lock: the whole escrow moves
-to `owed[holder]` (`LockCleared(holder, reserved, refunded)`), since the holder did nothing wrong. The
-compulsory NFT stays burned. A **lapsed** lock forfeits, as a lapse by public batch does (story
-044). The whole escrow moves to `pendingBurn`, the gate emits `LockLapsed(holder, reserved,
-potSteps, forfeited)` and then `LockCleared(holder, reserved, 0)`, and `_settle()` tries the burns in
-the same transaction. A failed burn stays pending (`BurnDeferred`) for `settle()`, and the clear
-never reverts on it. If `minter.potSteps()` itself reverts, the lock is treated as lapsed
-(protocol-favouring) and `LockLapsed` reports `potSteps` 0, so a broken minter view cannot brick the
-owner's lever. `clearLock` is `nonReentrant` (shared guard). Both branches set
-`publicBatchRequired`. No event signature changed.
+**Clear.** `clearLock()` reads `minter.potSteps()` in a try/catch and uses the same live/lapsed
+test as `lockInfo()` and the hooks (`potSteps == reserved` is live). It **forfeits only if all** of
+these hold (story 045, could-have-claimed rule): the `potSteps()` read succeeded and is `> reserved`;
+`!minter.paused()`; `minter.lockGate() == address(this)`; `!nftMinter.paused()`. Otherwise it
+**refunds**: the whole escrow moves to `owed[holder]` (`LockCleared(holder, reserved, refunded)`) and
+the compulsory NFT stays burned. That covers a live lock (the holder did nothing wrong), a reverting
+`potSteps()` (**refund-on-revert**, human ruling 2026-12-01, settling story 044's open Concern and
+audit F-01 pns35f1 / L-01 pns35l1: `potSteps()` can revert on dependencies unrelated to lapse such as
+`psm.gem()` or `mintDebtHook.ratio()`), the `potSteps()` 0 sentinel (reads as live; pns29l2
+deliberately untouched), a paused minter or NFTMinterV2 (the holder cannot claim; this includes a
+lock that lapsed BEFORE the pause, since an unpaused public batch still forfeits it later), and an
+unwired or repointed gate. A forfeit moves the whole escrow to `pendingBurn`, emits `LockLapsed(holder,
+reserved, potSteps, forfeited)` (with the `potSteps` that proved the lapse) and then
+`LockCleared(holder, reserved, 0)`, and `_settle()` tries the burns in the same transaction. A
+failed burn stays pending (`BurnDeferred`) for `settle()`, and the clear never reverts on it. A
+broken minter view refunds rather than bricking the owner's lever; `paused()` / `lockGate()` /
+`nftMinter.paused()` are plain getters on immutable contracts, called directly (their failure would
+revert the clear, never forfeit). Accepted: the owner can force a refund of a genuinely lapsed lock
+(e.g. gas-starving the `potSteps()` call); owner-only, holder-favouring, nobody gains. `lockInfo()`
+still reverts whenever `potSteps()` reverts (consumers depend on its shape); `clearLock` is safe
+regardless. `clearLock` is `nonReentrant` (shared guard). Both branches set `publicBatchRequired`.
+No event signature changed.
 
 **Settle.** `authorize` only does accounting and then runs an internal `_settle()` that tries each
 pending index's `nftMinter.burn(address(this), id, amount)` in its own try/catch. Success zeroes it

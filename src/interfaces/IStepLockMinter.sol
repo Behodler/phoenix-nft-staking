@@ -43,4 +43,9 @@ interface IStepLockMinter {
     ///         is exactly the pot the batch sizes `free` from, so the gate burns
     ///         `k = min(batchPotSteps(), reserved, maxFreePerBatch())` for a claim.
     function batchPotSteps() external view returns (uint256);
+
+    /// @notice Whether the minter is paused (OZ `Pausable`). Story 045: while paused no holder can
+    ///         claim, so `StepLockGate.clearLock()` refunds instead of forfeiting, and the minter's
+    ///         lapse figure (`potSteps()`) is frozen.
+    function paused() external view returns (bool);
 }

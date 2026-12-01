@@ -8,6 +8,7 @@ pragma solidity ^0.8.20;
 ///         Story 041: `sweepUnmetered` is a no-op that counts its calls (`sweepCalls`), and
 ///         `batchPotSteps` (story 042; was `rawPotSteps`) returns a settable value (default 0, so the
 ///         backstop is inert unless set).
+///         Story 045: `paused` is settable (default false), mirroring the minter's OZ `paused()`.
 contract MockStepLockMinter {
     uint256 public potSteps;
     uint256 public batchPotSteps;
@@ -15,6 +16,7 @@ contract MockStepLockMinter {
     uint256 public maxFreePerBatch;
     uint256 public dispatcherIndex;
     address public lockGate;
+    bool public paused;
 
     constructor(uint256 maxFree, uint256 index) {
         maxFreePerBatch = maxFree;
@@ -39,6 +41,10 @@ contract MockStepLockMinter {
 
     function setBatchPotSteps(uint256 steps) external {
         batchPotSteps = steps;
+    }
+
+    function setPaused(bool p) external {
+        paused = p;
     }
 
     function sweepUnmetered() external {

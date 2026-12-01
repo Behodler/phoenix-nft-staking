@@ -137,6 +137,15 @@ import {IStepLockGate} from "./interfaces/IStepLockGate.sol";
 /// switch is `incrementAuthVersion`), so pausing stops new reservations but still lets the
 /// reserve drain into phUSD. Admin setters and `rescueERC20` stay callable while paused.
 ///
+/// **A pause FREEZES the lapse figure (story 045, audit pns29l4).** `pause()` credits pre-pause
+/// delivery (best effort; it never reverts because of the streamer), and while paused nothing
+/// streamed is credited to `streamedPotUSDC`: `potSteps()`, `batchPotSteps()` and the
+/// `previewBatchFor` gate input cannot rise because of the paused interval, so a lock live at the
+/// pause is live at the unpause. `unpause()` settles the paused-period stream and re-checkpoints
+/// without crediting (failing closed if it cannot); that USDC is unmetered raw balance, which
+/// `sweepUnmetered` (>= 1 USDC) returns to the stream: delayed, not lost. NFTMinterV2 pauses,
+/// per-index `disabled` and dispatcher pauses are NOT observed here (see multi-token-nudge §11.4).
+///
 /// @dev **AUDIT-CRITICAL — `mintFor` power.** This contract holds unlimited free-mint power
 ///      over its dispatcher index, bounded only by its own logic. `NFTMinterV2.mintFor`
 ///      ignores the NFTMinter pause and the per-index `disabled` flag. Free mints are still
@@ -410,6 +419,10 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
     error BatchMint__PairMismatch();
     error BatchMint__ZeroBuyer();
     error BatchMint__UnauthorizedBuyer(address caller);
+    /// @notice Story 045: `unpause()` could not settle the paused-period discount-token stream and
+    ///         re-checkpoint, so it fails closed (the minter stays paused). Recover by repointing or
+    ///         unsetting `nudgeStreamer`.
+    error BatchMint__UnpauseSettleFailed();
     error Rescue__ReservedFunds(uint256 requested, uint256 unreserved);
 
     event NudgeTokenWhitelistChanged(address indexed token, bool allowed);
@@ -582,12 +595,50 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
     }
 
     /// @notice Pause `batchMint` (and with it every free mint). Pauser only.
+    /// @dev    Story 045 (audit pns29l4): FREEZES the lapse figure. Pre-pause delivery is credited
+    ///         first (flush the discount-token stream, then credit `totalStreamed`), each step in its
+    ///         own try/catch so this can NEVER revert because of the streamer (PauserV2 does not
+    ///         catch a `pause()` failure). A skipped credit (streamer revert, gas starvation) leaves
+    ///         that delivery unmetered: the lapse figure only gets lower, which favours the holder.
     function pause() external override onlyPauser {
+        address streamer = nudgeStreamer;
+        address dt = address(discountToken);
+        if (streamer != address(0) && dt != address(0)) {
+            try INudgeStreamer(streamer).pullPendingStream(dt) {} catch {}
+            try INudgeStreamerV2(streamer).totalStreamed(address(this), dt) returns (uint256 t) {
+                uint256 cp = _streamedCheckpoint;
+                if (t > cp) {
+                    streamedPotUSDC += t - cp;
+                    _streamedCheckpoint = t;
+                }
+            } catch {}
+        }
         _pause();
     }
 
     /// @notice Resume `batchMint`. Pauser only.
+    /// @dev    Story 045: settles the paused-period discount-token stream to this contract and
+    ///         re-checkpoints WITHOUT crediting, so nothing delivered while paused ever reaches
+    ///         `streamedPotUSDC` (it is unmetered raw balance, which `sweepUnmetered` re-streams:
+    ///         delayed, not lost). Metering resumes from this moment. Settle-then-checkpoint keeps
+    ///         `totalStreamed >= _streamedCheckpoint` (no underflow in `_meteredUSDCView`). If either
+    ///         call fails, reverts `BatchMint__UnpauseSettleFailed` (fail closed: PauserV2 catches it
+    ///         and the minter stays paused), because unpausing with an un-settled paused-period
+    ///         stream would let the next batch credit it. Recover with `setNudgeStreamer`.
     function unpause() external override onlyPauser {
+        address streamer = nudgeStreamer;
+        address dt = address(discountToken);
+        if (streamer != address(0) && dt != address(0)) {
+            try INudgeStreamer(streamer).pullPendingStream(dt) {}
+            catch {
+                revert BatchMint__UnpauseSettleFailed();
+            }
+            try INudgeStreamerV2(streamer).totalStreamed(address(this), dt) returns (uint256 t) {
+                _streamedCheckpoint = t;
+            } catch {
+                revert BatchMint__UnpauseSettleFailed();
+            }
+        }
         _unpause();
     }
 
@@ -1279,12 +1330,14 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
 
     /// @dev Story 038: add the streamer's `totalStreamed(this, discountToken)` delta since the
     ///      last checkpoint to the metered pot. No-op with no streamer or no discount token.
+    ///      Story 045: while PAUSED the checkpoint advances WITHOUT crediting, so a paused-period
+    ///      settle (a third-party `collectNudge`, `rescueFromStream`, a sweep) stays unmetered.
     function _creditStreamed() private {
         address streamer = nudgeStreamer;
         address dt = address(discountToken);
         if (streamer == address(0) || dt == address(0)) return;
         uint256 t = INudgeStreamerV2(streamer).totalStreamed(address(this), dt);
-        streamedPotUSDC += t - _streamedCheckpoint;
+        if (!paused()) streamedPotUSDC += t - _streamedCheckpoint;
         _streamedCheckpoint = t;
     }
 
@@ -1308,12 +1361,13 @@ contract BatchNFTMinterNudgeDiscountLockable is Ownable, Pausable, ReentrancyGua
     ///      (`streamedPotUSDC` plus the not-yet-credited `totalStreamed` delta), and, separately,
     ///      the un-flushed discount-token stream `pending` (which a flush or a `collectNudge` settle
     ///      would add to BOTH the raw and the metered pot). `(streamedPotUSDC, 0)` with no streamer
-    ///      or no discount token.
+    ///      or no discount token, and (story 045) while PAUSED: nothing streamed during a pause is
+    ///      ever metered, so the lapse figure is frozen.
     function _meteredUSDCView() private view returns (uint256 metered, uint256 pending) {
         metered = streamedPotUSDC;
         address streamer = nudgeStreamer;
         address dt = address(discountToken);
-        if (streamer != address(0) && dt != address(0)) {
+        if (streamer != address(0) && dt != address(0) && !paused()) {
             metered += INudgeStreamerV2(streamer).totalStreamed(address(this), dt) - _streamedCheckpoint;
             pending = INudgeStreamerV2(streamer).pendingStream(address(this), dt);
         }

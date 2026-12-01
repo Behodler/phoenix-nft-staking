@@ -23,6 +23,7 @@ contract StepLockEscrowHandler is Test {
         NudgeStreamerV2 streamer;
         MockUSDC usdc;
         address owner;
+        address pauser;
         address donor;
         address recipient;
     }
@@ -47,6 +48,17 @@ contract StepLockEscrowHandler is Test {
     uint256 public lapsedClears;
     uint256 public liveClears;
     uint256 public clearViolations;
+    // Story 045: minter pause / unpause.
+    uint256 public pauses;
+    uint256 public unpauses;
+    uint256 public pausedClears;
+    /// @dev A forfeit (lapse by batch or by `clearLock`) while the minter is paused.
+    uint256 public pausedForfeitViolations;
+    /// @dev A lock that was live when the minter was paused was forfeited before the holder had an
+    ///      unpaused block in which it was live (or was not live at the unpause).
+    uint256 public protectedForfeitViolations;
+    /// @dev The holder of a lock that was live at the pause, until the first unpaused moment.
+    address public protectedHolder;
 
     constructor(Refs memory refs, address[] memory actors_, address[] memory bonus, uint256[] memory zeroMins) {
         r = refs;
@@ -186,6 +198,8 @@ contract StepLockEscrowHandler is Test {
             if (_owedOf(sn.holder) - sn.owedBefore != sn.escrowBefore - (delivered - 1)) ++claimViolations;
         } else if (sn.lapse) {
             ++lapses;
+            if (r.batch.paused()) ++pausedForfeitViolations;
+            if (protectedHolder != address(0) && protectedHolder == sn.holder) ++protectedForfeitViolations;
             if (consumed != sn.escrowBefore) ++lapseViolations;
             if (_owedOf(sn.holder) != sn.owedBefore) ++lapseViolations;
         }
@@ -215,16 +229,25 @@ contract StepLockEscrowHandler is Test {
     /// @dev Story 044: snapshot lapsed-ness before the call. A lapsed clear must forfeit the
     ///      whole escrow and refund nothing (counted into `lapseViolations`, invariant 3); a live
     ///      clear refunds the whole escrow and burns nothing more.
+    ///      Story 045: a clear while the minter is paused refunds like a live clear (the holder
+    ///      cannot claim), and must never forfeit (`pausedForfeitViolations`).
     function clearLock() external {
         (address h,, bool live) = r.gate.lockInfo();
+        bool minterPaused = r.batch.paused();
+        if (minterPaused) live = true; // story 045: paused => refund
         uint256 escrowBefore = _escrowAll();
         uint256 owedBefore = _owedOf(h);
         uint256 consumedBefore = _burnedAll() + _pendingAll();
         vm.prank(r.owner);
         try r.gate.clearLock() {
             uint256 consumed = _burnedAll() + _pendingAll() - consumedBefore;
+            if (minterPaused && h != address(0)) {
+                ++pausedClears;
+                if (consumed != 0) ++pausedForfeitViolations;
+            }
             if (h != address(0) && !live) {
                 ++lapsedClears;
+                if (protectedHolder != address(0) && protectedHolder == h) ++protectedForfeitViolations;
                 if (_owedOf(h) != owedBefore) ++lapseViolations;
                 if (consumed != escrowBefore) ++lapseViolations;
             } else if (h != address(0)) {
@@ -232,7 +255,42 @@ contract StepLockEscrowHandler is Test {
                 if (_owedOf(h) - owedBefore != escrowBefore) ++clearViolations;
                 if (consumed != 0) ++clearViolations;
             }
+            if (protectedHolder == h) protectedHolder = address(0); // the lock is gone
         } catch {}
+    }
+
+    /// @dev Story 045: the pauser pauses the minter. A lock that is LIVE now becomes protected:
+    ///      it must still be live at the unpause, and nothing may forfeit it before then.
+    function pauseMinter() external {
+        if (r.batch.paused()) return;
+        (address h,, bool live) = r.gate.lockInfo();
+        vm.prank(r.pauser);
+        r.batch.pause();
+        ++pauses;
+        if (h != address(0) && live) protectedHolder = h;
+    }
+
+    /// @dev Story 045: the hazard sequence of audit pns29l4 as one action: pause (protecting a live
+    ///      lock), then let the stream run on through the pause. Separate `pauseMinter` / `stream`
+    ///      calls reach it too, just rarely; this keeps the ghost rules exercised every run.
+    function pauseAndStream(uint256 amtSeed, uint256 warpSeed) external {
+        this.pauseMinter();
+        this.stream(amtSeed, warpSeed);
+    }
+
+    /// @dev Story 045: the pauser unpauses. A protected lock must be live in this (unpaused)
+    ///      block, giving the holder a block to claim in; after that it is no longer protected.
+    function unpauseMinter() external {
+        if (!r.batch.paused()) return;
+        vm.prank(r.pauser);
+        r.batch.unpause();
+        ++unpauses;
+        address p = protectedHolder;
+        if (p != address(0)) {
+            (address h,, bool live) = r.gate.lockInfo();
+            if (h == p && !live) ++protectedForfeitViolations;
+            protectedHolder = address(0);
+        }
     }
 
     function toggleBurner() external {
@@ -245,7 +303,10 @@ contract StepLockEscrowHandler is Test {
 ///         (2) deposited == burned + escrow + pending + owed + withdrawn;
 ///         (3) a claim never burns more than the `free` it delivered, and a lapse refunds nothing,
 ///             whether a public batch or `clearLock` ends it (story 044);
-///         (4) no actor's balance ever decreases except by their own transfers into the gate.
+///         (4) no actor's balance ever decreases except by their own transfers into the gate;
+///         (5) story 045: no forfeit happens while the minter is paused, and no lock that was live
+///             when the minter was paused is forfeited before the holder has had an unpaused block in
+///             which it was live.
 /// forge-config: default.invariant.runs = 48
 /// forge-config: default.invariant.depth = 60
 /// forge-config: default.invariant.fail-on-revert = false
@@ -274,6 +335,7 @@ contract StepLockGateEscrowInvariantTest is StepLockGateIntegrationFixture {
             streamer: streamer,
             usdc: usdc,
             owner: owner,
+            pauser: pauser,
             donor: donor,
             recipient: recipient
         });
@@ -301,6 +363,13 @@ contract StepLockGateEscrowInvariantTest is StepLockGateIntegrationFixture {
         assertEq(handler.claimViolations(), 0, "a claim burns exactly its free, never more");
         assertEq(handler.lapseViolations(), 0, "a lapse forfeits all and refunds nothing (batch or clearLock)");
         assertEq(handler.clearViolations(), 0, "clearLock of a live lock refunds the whole escrow");
+    }
+
+    function invariant_5_pauseNeverForfeitsAClaimableLock() public view {
+        assertEq(handler.pausedForfeitViolations(), 0, "no forfeit while the minter is paused");
+        assertEq(
+            handler.protectedForfeitViolations(), 0, "a lock live at the pause is live at the unpause, never forfeited before"
+        );
     }
 
     function invariant_4_balancesMoveOnlyByOwnTransfers() public view {
