@@ -37,6 +37,14 @@ import {IStepLockMinter} from "./interfaces/IStepLockMinter.sol";
 ///         nothing wrong); a LAPSED lock forfeits, whether a public batch or `clearLock` ends it
 ///         (story 044).
 ///
+///         COULD-HAVE-CLAIMED RULE (story 045, human ruling 2026-12-01; audit pns29l4, pns35l1,
+///         pns35f1, pns31l1): escrow is forfeited only when the lapse is PROVEN and the holder COULD
+///         have claimed. Anything unknown or blocked refunds. On the batch path a minter pause
+///         FREEZES the lapse figure (nothing streamed while the minter is paused is ever metered),
+///         so time spent paused can never lapse a lock. `clearLock()` forfeits only when
+///         `minter.potSteps()` succeeds and exceeds `reserved`, the minter is not paused, the
+///         minter still consults this gate and NFTMinterV2 is not paused; otherwise it refunds.
+///
 ///         `authorize` (the minter, inside `batchMint`) does ACCOUNTING only: it moves escrow into
 ///         `pendingBurn` and `owed`, then attempts every pending burn with a per-call try/catch, so
 ///         a failing burn (e.g. the gate's burner right revoked) can never block a mint. A
@@ -86,16 +94,19 @@ import {IStepLockMinter} from "./interfaces/IStepLockMinter.sol";
 ///         or owed, and for every id `balanceOf(gate, id) == escrow + pendingBurn + totalOwed`
 ///         (`accounting(id)`). `rescueERC20` exists for stray ERC20s only, never to `owner()`.
 ///
-///         PAUSE scope: pausing (or disabling) stops new locks and extensions (the hooks) only.
-///         `authorize`, `settle` and `withdraw` are never paused, so mints and refunds are never
-///         frozen. To stop batches, pause the minter; to drop lock enforcement, the owner can
-///         `clearLock()` or unset the minter's `lockGate`.
+///         PAUSE scope: pausing (or disabling) THIS gate stops new locks and extensions (the hooks)
+///         only. `authorize`, `settle` and `withdraw` are never paused by the gate's own pause. To
+///         stop batches, pause the minter: that also freezes the lapse figure (story 045), so a
+///         live lock stays live through the pause, and `clearLock()` while the minter is paused
+///         refunds. To drop lock enforcement, the owner can `clearLock()` or unset the minter's
+///         `lockGate`.
 ///
 ///         ACTIVE-GATE BINDING (story 039, audit run 29 M-01 `pns29m1`): a lock and `enable()`
 ///         revert `StepLock__NotActiveGate(active)` unless `minter.lockGate() == address(this)`.
 ///         Stale-lock caveat: a lock recorded BEFORE the minter is unset / repointed stays recorded
-///         here, with its escrow. Resolve any live lock (the holder's claim, or `clearLock()`,
-///         which refunds a live lock and forfeits a lapsed one) before unwiring a gate.
+///         here, with its escrow. `clearLock()` of such a stale lock always REFUNDS (story 045: the
+///         holder cannot claim through a gate the minter no longer consults), but prefer resolving
+///         any lock (the holder's claim, or `clearLock()`) before unwiring a gate.
 ///
 ///         Reentrancy: the hooks, `authorize`, `settle`, `withdraw` and `clearLock` share one guard.
 ///
@@ -156,7 +167,7 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, ERC1
     uint256[] private _pendingIds;
     mapping(uint256 => bool) private _pendingListed;
 
-    /// @notice NFTs of `id` owed back to `holder` (claim remainder, `clearLock` refund of a live lock).
+    /// @notice NFTs of `id` owed back to `holder` (claim remainder, `clearLock` refund).
     mapping(address => mapping(uint256 => uint256)) public owed;
     /// @notice Sum of `owed[*][id]` over all holders.
     mapping(uint256 => uint256) public totalOwed;
@@ -200,8 +211,9 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, ERC1
     /// @notice The holder batch-minted with a live lock, ending it: `k` NFTs burned in total
     ///         (compulsory one included), `refunded` owed back.
     event LockClaimed(address indexed holder, uint256 reserved, uint256 potSteps, uint256 k, uint256 refunded);
-    /// @notice A lapsed lock ended (by a public batch, or by `clearLock` with `potSteps` 0 when the
-    ///         minter's view reverted); the whole escrow (`forfeited`) goes to burn.
+    /// @notice A lapsed lock ended (by a public batch, or by `clearLock` when the could-have-claimed
+    ///         rule holds, story 045); the whole escrow (`forfeited`) goes to burn. `potSteps` is the
+    ///         figure that proved the lapse (always `> reserved`).
     event LockLapsed(address indexed holder, uint256 reserved, uint256 potSteps, uint256 forfeited);
     /// @notice The owner ended a recorded lock with `clearLock`. Live lock: the escrow (`refunded`)
     ///         is owed back. Lapsed lock: `refunded` is 0, preceded by `LockLapsed` (forfeit).
@@ -418,7 +430,7 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, ERC1
     }
 
     /// @notice Collect the NFTs owed to `msg.sender` for `ids` (claim remainder, `clearLock`
-    ///         refund of a live lock) in one `safeBatchTransferFrom`. Pull only; never paused. Reverts
+    ///         refund) in one `safeBatchTransferFrom`. Pull only; never paused. Reverts
     ///         `StepLock__NothingOwed` when nothing is owed for any of `ids`. A duplicated id pays
     ///         once (its later entries carry 0).
     /// @param  ids Indices to collect.
@@ -453,17 +465,22 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, ERC1
         return (type(uint256).max, false);
     }
 
-    /// @notice Owner emergency lever: end the recorded lock. A LIVE lock (`potSteps() <= reserved`)
-    ///         is refunded: the holder did nothing wrong, so the whole escrow is owed back to them
-    ///         (the compulsory NFT stays burned). A LAPSED lock (`potSteps() > reserved`) forfeits
-    ///         its whole escrow exactly as a public batch would (story 044): only a claim refunds.
+    /// @notice Owner emergency lever: end the recorded lock. The escrow is FORFEITED (story 044,
+    ///         exactly as a public batch would) only when the holder could have claimed (story 045):
+    ///         `minter.potSteps()` succeeds and is `> reserved`, AND `!minter.paused()`, AND
+    ///         `minter.lockGate() == address(this)`, AND `!nftMinter.paused()`. In every other case,
+    ///         a live lock, a reverting `potSteps()` (refund-on-revert, human ruling 2026-12-01), a
+    ///         paused minter, an unwired / repointed gate or a paused NFTMinterV2, the whole escrow is
+    ///         REFUNDED (owed back; the compulsory NFT stays burned).
     /// @dev    Sets `publicBatchRequired` in both cases, so a public batch still separates two
-    ///         locks. Reverts `StepLock__NoLock` when no lock is recorded. The live/lapsed test is
-    ///         the one `lockInfo()` / `_admit` use. A lapsed clear emits `LockLapsed` then
-    ///         `LockCleared(holder, reserved, 0)` and tries the burns at once (`_settle()` never
-    ///         reverts; a failed burn stays pending for `settle()`). If `minter.potSteps()` reverts
-    ///         the lock is treated as lapsed (protocol-favouring) and `LockLapsed` reports 0, so a
-    ///         broken minter view can never brick this lever.
+    ///         locks. Reverts `StepLock__NoLock` when no lock is recorded. A forfeit emits `LockLapsed`
+    ///         then `LockCleared(holder, reserved, 0)` and tries the burns at once (`_settle()` never
+    ///         reverts; a failed burn stays pending for `settle()`). Un-brickable: `potSteps()` is
+    ///         read in a try/catch, so a broken minter view refunds instead of reverting. `paused()`,
+    ///         `lockGate()` and `nftMinter.paused()` are plain storage getters on immutable contracts
+    ///         and are called directly (a failure there reverts the clear; it can never forfeit).
+    ///         Accepted consequence: the owner can force a refund of a genuinely lapsed lock (e.g. by
+    ///         gas-starving the `potSteps()` call); owner-only and holder-favouring.
     function clearLock() external onlyOwner nonReentrant {
         Lock memory l = _lock;
         if (l.holder == address(0)) revert StepLock__NoLock();
@@ -508,6 +525,11 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, ERC1
     /// @return reserved The reserved steps (compulsory burned NFT included).
     /// @return live     True while `potSteps() <= reserved` (a recorded lock that is not live has
     ///                  lapsed and is ended by the next public batch).
+    /// @dev    Reverts when `minter.potSteps()` reverts (e.g. a PSM or mint-debt hook outage); left so
+    ///         deliberately (consumers depend on its shape). `clearLock()` is safe regardless: it
+    ///         refunds on a revert (story 045). `live` ignores pauses: a lock read as lapsed while the
+    ///         minter or NFTMinterV2 is paused, or after the gate was unwired, still refunds on
+    ///         `clearLock()`.
     function lockInfo() external view returns (address holder, uint256 reserved, bool live) {
         Lock memory l = _lock;
         holder = l.holder;

@@ -137,6 +137,15 @@ import {IStepLockGate} from "./interfaces/IStepLockGate.sol";
 /// switch is `incrementAuthVersion`), so pausing stops new reservations but still lets the
 /// reserve drain into phUSD. Admin setters and `rescueERC20` stay callable while paused.
 ///
+/// **A pause FREEZES the lapse figure (story 045, audit pns29l4).** `pause()` credits pre-pause
+/// delivery (best effort; it never reverts because of the streamer), and while paused nothing
+/// streamed is credited to `streamedPotUSDC`: `potSteps()`, `batchPotSteps()` and the
+/// `previewBatchFor` gate input cannot rise because of the paused interval, so a lock live at the
+/// pause is live at the unpause. `unpause()` settles the paused-period stream and re-checkpoints
+/// without crediting (failing closed if it cannot); that USDC is unmetered raw balance, which
+/// `sweepUnmetered` (>= 1 USDC) returns to the stream: delayed, not lost. NFTMinterV2 pauses,
+/// per-index `disabled` and dispatcher pauses are NOT observed here (see multi-token-nudge §11.4).
+///
 /// @dev **AUDIT-CRITICAL — `mintFor` power.** This contract holds unlimited free-mint power
 ///      over its dispatcher index, bounded only by its own logic. `NFTMinterV2.mintFor`
 ///      ignores the NFTMinter pause and the per-index `disabled` flag. Free mints are still
