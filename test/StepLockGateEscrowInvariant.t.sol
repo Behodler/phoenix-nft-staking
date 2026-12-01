@@ -270,6 +270,14 @@ contract StepLockEscrowHandler is Test {
         if (h != address(0) && live) protectedHolder = h;
     }
 
+    /// @dev Story 045: the hazard sequence of audit pns29l4 as one action: pause (protecting a live
+    ///      lock), then let the stream run on through the pause. Separate `pauseMinter` / `stream`
+    ///      calls reach it too, just rarely; this keeps the ghost rules exercised every run.
+    function pauseAndStream(uint256 amtSeed, uint256 warpSeed) external {
+        this.pauseMinter();
+        this.stream(amtSeed, warpSeed);
+    }
+
     /// @dev Story 045: the pauser unpauses. A protected lock must be live in this (unpaused)
     ///      block, giving the holder a block to claim in; after that it is no longer protected.
     function unpauseMinter() external {

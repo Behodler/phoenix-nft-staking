@@ -467,11 +467,12 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, ERC1
     function clearLock() external onlyOwner nonReentrant {
         Lock memory l = _lock;
         if (l.holder == address(0)) revert StepLock__NoLock();
-        bool lapsed = true;
+        bool lapsed;
         uint256 p;
         try minter.potSteps() returns (uint256 steps) {
             p = steps;
-            lapsed = steps > l.reserved;
+            lapsed = steps > l.reserved && !minter.paused() && minter.lockGate() == address(this)
+                && !nftMinter.paused();
         } catch {}
         delete _lock;
         publicBatchRequired = true;
