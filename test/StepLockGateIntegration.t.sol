@@ -14,6 +14,68 @@ import {IStepLockMinter} from "../src/interfaces/IStepLockMinter.sol";
 import {NudgeDiscountLockableFixture} from "./BatchNFTMinterNudgeDiscountLockable.t.sol";
 import {MockNFTMinterV2Burnable} from "./mocks/MockNFTMinterV2Burnable.sol";
 
+/// @dev Story 046 (audit run 29 L-01 `pns29l1`): a smart-wallet lock holder that claims and
+///      relocks inside ONE transaction. It is the holder because `authorize`'s caller is the
+///      `batchMint` `msg.sender`, and its `nft.safeTransferFrom(address(this), gate, ...)`
+///      satisfies the gate's `operator == from`.
+contract RelockAttacker {
+    BatchNFTMinterNudgeDiscountLockable internal immutable batch;
+    IERC1155 internal immutable nft;
+    address internal immutable gate;
+
+    constructor(BatchNFTMinterNudgeDiscountLockable batch_, IERC1155 nft_, address gate_, IERC20 usds) {
+        batch = batch_;
+        nft = nft_;
+        gate = gate_;
+        usds.approve(address(batch_), type(uint256).max);
+    }
+
+    function lock(uint256 id, uint256 amount) external {
+        nft.safeTransferFrom(address(this), gate, id, amount, "");
+    }
+
+    function _batch(address[] calldata bonusTokens, uint256[] calldata mins) internal returns (uint256 free) {
+        (, uint256 total,, uint256 paidCost,,,,) = batch.previewBatchFor(address(this));
+        (, uint8 boost,,) = batch.previewBoost();
+        (, free,) = batch.batchMint(total, boost, address(this), paidCost, bonusTokens, mins);
+    }
+
+    /// Claim (the holder's batch ends the lock), then relock at once.
+    function claimAndRelock(uint256 id, uint256 amount, address[] calldata bonusTokens, uint256[] calldata mins)
+        external
+    {
+        _batch(bonusTokens, mins);
+        nft.safeTransferFrom(address(this), gate, id, amount, "");
+    }
+
+    /// The `pns29l1` shape: claim, top up the raw pot, run its own public batch, relock.
+    function claimTopUpBatchRelock(
+        IERC20 usdc,
+        uint256 topUp,
+        uint256 id,
+        uint256 amount,
+        address[] calldata bonusTokens,
+        uint256[] calldata mins
+    ) external {
+        _batch(bonusTokens, mins); // claim
+        usdc.transfer(address(batch), topUp); // raw pot top-up
+        require(_batch(bonusTokens, mins) > 0, "RelockAttacker: public batch minted nothing");
+        nft.safeTransferFrom(address(this), gate, id, amount, "");
+    }
+
+    function onERC1155Received(address, address, uint256, uint256, bytes calldata) external pure returns (bytes4) {
+        return this.onERC1155Received.selector;
+    }
+
+    function onERC1155BatchReceived(address, address, uint256[] calldata, uint256[] calldata, bytes calldata)
+        external
+        pure
+        returns (bytes4)
+    {
+        return this.onERC1155BatchReceived.selector;
+    }
+}
+
 /// @title StepLockGate — integration with the REAL `BatchNFTMinterNudgeDiscountLockable` (story 037)
 ///
 /// Wires the real gate to the real lockable minter (nft-staking:036) through
@@ -63,7 +125,7 @@ abstract contract StepLockGateIntegrationFixture is NudgeDiscountLockableFixture
         accepted[1] = 2;
         accepted[2] = 3;
         gate =
-            new StepLockGate(owner, IStepLockMinter(address(batch)), INFTMinterV2(address(burnable)), IERC1155(address(nft)), accepted, 10, 10);
+            new StepLockGate(owner, IStepLockMinter(address(batch)), INFTMinterV2(address(burnable)), IERC1155(address(nft)), accepted, 10, 10, 1);
         burnable.setAuthorizedBurner(address(gate), true);
         // Story 043: a lock is a transfer; bubble the gate's own revert reasons through the mock.
         nft.setBubbleReceiverReverts(true);
@@ -220,7 +282,7 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
         assertEq(batch.availablePotUSDC(), 0, "no pot left");
         (address h,,) = _lockState();
         assertEq(h, address(0), "lapse ended the recorded lock");
-        assertFalse(gate.publicBatchRequired());
+        assertEq(gate.lockEndedAt(), block.timestamp, "lapse-ending batch starts the relock cooldown");
     }
 
     // =====================================================================
@@ -254,7 +316,7 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
         assertEq(nft.balanceOf(recipient, IDX), free + paid);
         assertEq(batch.pendingBuyUSDC(), 3 * P0_USDC, "only the USDC backing free * P0 reserved");
         assertEq(batch.availablePotUSDC(), P0_USDC / 2, "fractional remainder stays pot");
-        assertTrue(gate.publicBatchRequired());
+        assertEq(gate.lockEndedAt(), block.timestamp, "claim starts the relock cooldown");
     }
 
     function test_HolderCapBindsAtReserved_potEqualsReserved() public {
@@ -279,7 +341,8 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
         (address h,,) = _lockState();
         assertEq(h, address(0), "lock ended");
 
-        // The undelivered steps are forfeit: the next pot is public (after the gap rule clears).
+        // The undelivered steps are forfeit: the next pot is public (no lock may form until the
+        // relock cooldown ends; story 046).
         // The paid mints raised P0 by 1 bp each, so fund 3.5 steps' USDC for 3 whole steps.
         _streamPot(3 * P0_USDC + P0_USDC / 2);
         assertFalse(_previewFor(other).lockedOut);
@@ -302,7 +365,7 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
         assertEq(h, holder, "lock survives");
         assertEq(reserved, 3);
         assertTrue(live);
-        assertFalse(gate.publicBatchRequired());
+        assertEq(gate.lockEndedAt(), 0, "a reverted claim ends nothing");
     }
 
     function test_HolderBatch_totalMismatch_lockSurvives() public {
@@ -319,7 +382,7 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
         (address h, uint256 reserved,) = _lockState();
         assertEq(h, holder, "lock survives");
         assertEq(reserved, 3);
-        assertFalse(gate.publicBatchRequired());
+        assertEq(gate.lockEndedAt(), 0, "a reverted claim ends nothing");
 
         // And the holder can still claim afterwards.
         (, uint256 free,) = _batchAs(holder);
@@ -327,7 +390,7 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
     }
 
     // =====================================================================
-    // 5. Re-lock after a lapse, and after a claim (gap rule D2)
+    // 5. Re-lock after a lapse, and after a claim (relock cooldown, story 046; was gap rule D2)
     // =====================================================================
 
     function test_LockOnLapsedLock_blockedUntilPublicBatch_thenNewHolder() public {
@@ -346,6 +409,13 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
         emit LockLapsed(holder, 2, 3, 2 - 1);
         _batchAs(third);
 
+        // Story 046 (R2): the lapse-ending batch started the relock cooldown.
+        uint256 allowedAt = gate.relockAllowedAt();
+        assertEq(allowedAt, block.timestamp + 1 hours);
+        vm.prank(other);
+        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__RelockCooldown.selector, allowedAt));
+        nft.safeTransferFrom(other, address(gate), 3, 2, "");
+        vm.warp(allowedAt);
         _lock(other, 3, 2);
         (address h, uint256 reserved, bool live) = _lockState();
         assertEq(h, other, "caller became the new holder");
@@ -354,17 +424,33 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
         assertEq(nft.balanceOf(other, 3), 8);
     }
 
-    function test_GapRule_afterClaim_newLockNeedsPublicBatch() public {
+    function test_Cooldown_afterClaim_newLockWaitsForCooldown_notPublicBatch() public {
         _lock(holder, 1, 2);
         _streamPot(2 * P0_USDC);
         _batchAs(holder);
+        uint256 endedAt = block.timestamp;
+        assertEq(gate.relockAllowedAt(), endedAt + 1 hours);
         vm.prank(other);
-        vm.expectRevert(StepLockGate.StepLock__PublicBatchRequired.selector);
+        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__RelockCooldown.selector, endedAt + 1 hours));
         nft.safeTransferFrom(other, address(gate), 1, 1, "");
 
-        _streamPot(P0_USDC + P0_USDC / 2); // P0 grew 1 bp per paid mint: 1.5 steps' USDC for 1 step
-        _batchAs(other); // public batch
-        assertFalse(gate.publicBatchRequired());
+        // A public batch inside the cooldown does not open it (the gap rule is gone): lengthen the
+        // cooldown to a week, stream ~3 steps in a day and let `other` batch them publicly.
+        vm.prank(owner);
+        gate.setRelockCooldownHours(168);
+        uint256 allowedAt = endedAt + 168 hours;
+        _donate(address(usdc), 30 * P0_USDC);
+        vm.warp(block.timestamp + 1 days);
+        (, uint256 free,) = _batchAs(other); // public batch (no lock recorded)
+        assertGt(free, 0, "a real public batch");
+        assertEq(gate.relockAllowedAt(), allowedAt, "a public batch with no lock does not restart it");
+        vm.prank(other);
+        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__RelockCooldown.selector, allowedAt));
+        nft.safeTransferFrom(other, address(gate), 1, 1, "");
+
+        // Only time opens it. The stream kept metering, so batch the pot out publicly first.
+        vm.warp(allowedAt);
+        _batchAs(other);
         _lock(other, 1, 1);
         (address h,,) = _lockState();
         assertEq(h, other);
@@ -564,7 +650,7 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
         assertEq(batch.availablePotUSDC(), 0);
         (address h,,) = _lockState();
         assertEq(h, address(0));
-        assertFalse(gate.publicBatchRequired(), "publicBatchRequired cleared");
+        assertEq(gate.lockEndedAt(), block.timestamp, "lapse-ending batch starts the relock cooldown");
     }
 
     /// @dev Griefing: repeated 1-wei `collectNudge`s by a third party settle the stream TO the
@@ -758,9 +844,9 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
     }
 
     /// @dev Story 044: a lapsed lock that the OWNER clears forfeits exactly as a public batch would.
-    ///      Nothing is owed, the escrow is burned in the clear tx, and the gap rule still applies:
-    ///      a new holder can lock only after a public batch.
-    function test_ClearLock_lapsedLock_forfeits_thenGapRule_newHolder() public {
+    ///      Nothing is owed, the escrow is burned in the clear tx, and (story 046) the clear starts
+    ///      the relock cooldown: a new holder can lock only once it has run, a public batch or not.
+    function test_ClearLock_lapsedLock_forfeits_thenCooldown_newHolder() public {
         _lock(holder, 1, 3);
         _streamPot(4 * P0_USDC);
         assertEq(batch.potSteps(), 4, "lapsed: 4 > 3");
@@ -777,20 +863,26 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
         assertEq(gate.pendingBurn(1), 0);
         assertEq(_burnedOf(1), 3, "the whole lock burned");
         assertEq(nft.balanceOf(address(gate), 1), 0);
-        assertTrue(gate.publicBatchRequired());
+        assertEq(gate.lockEndedAt(), block.timestamp, "clear starts the relock cooldown");
+        uint256 allowedAt = gate.relockAllowedAt();
+        assertEq(allowedAt, block.timestamp + 1 hours);
         _assertGateAccounting("lapsed clear");
 
         vm.prank(other);
-        vm.expectRevert(StepLockGate.StepLock__PublicBatchRequired.selector);
+        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__RelockCooldown.selector, allowedAt));
         nft.safeTransferFrom(other, address(gate), 2, 2, "");
 
         (, uint256 free,) = _batchAs(other); // public batch: the whole pot
         assertEq(free, 4);
-        assertFalse(gate.publicBatchRequired());
+        assertEq(gate.relockAllowedAt(), allowedAt, "a public batch does not open the cooldown");
+        vm.prank(other);
+        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__RelockCooldown.selector, allowedAt));
+        nft.safeTransferFrom(other, address(gate), 2, 2, "");
 
+        vm.warp(allowedAt);
         _lock(other, 2, 2);
         (address h, uint256 reserved, bool liveNew) = _lockState();
-        assertEq(h, other, "new holder after the public batch");
+        assertEq(h, other, "new holder once the cooldown ran");
         assertEq(reserved, 2);
         assertTrue(liveNew);
         _assertGateAccounting("new lock");
@@ -865,6 +957,7 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
         assertEq(gate.pendingBurn(1), 4);
         burnable.setAuthorizedBurner(address(gate), true);
 
+        vm.warp(gate.relockAllowedAt()); // story 046: the lapse-ending batch started the cooldown
         _lock(other, 2, 7);
         _streamPot(7 * P0_USDC + P0_USDC / 2);
         (, uint256 free,) = _batchAs(other);
@@ -873,5 +966,98 @@ contract StepLockGateIntegrationTest is StepLockGateIntegrationFixture {
         assertEq(_burnedOf(1) + _burnedOf(2), 12, "5 + 7");
         assertEq(gate.owed(other, 2), 0);
         _assertGateAccounting("12");
+    }
+}
+
+/// @title Story 046: the relock cooldown closes same-transaction claim-and-relock (`pns29l1`)
+/// @dev   The gap rule (D2) never stopped a contract from claiming, topping up the raw pot, running
+///        its own "public" batch and relocking in one transaction. A time-based cooldown makes any
+///        same-transaction (indeed same-block) relock impossible: `lockEndedAt` is written in the
+///        claim and `block.timestamp < lockEndedAt + hours * 1 hours` for the rest of the tx.
+contract StepLockGateRelockCooldownRegressionTest is StepLockGateIntegrationFixture {
+    RelockAttacker internal attacker;
+
+    function setUp() public override {
+        super.setUp();
+        attacker = new RelockAttacker(batch, IERC1155(address(nft)), address(gate), IERC20(address(usds)));
+        usds.mint(address(attacker), CALLER_USDS);
+        usdc.mint(address(attacker), 100 * P0_USDC);
+        for (uint256 id = 1; id <= 3; ++id) {
+            nft.mint(address(attacker), id, 10);
+        }
+    }
+
+    function _nftBalances(address who) internal view returns (uint256[4] memory b) {
+        for (uint256 id = 0; id <= 3; ++id) {
+            b[id] = nft.balanceOf(who, id);
+        }
+    }
+
+    function test_SmartWallet_claimAndRelock_sameTx_revertsRelockCooldown() public {
+        attacker.lock(1, 2);
+        (address h,,) = _lockState();
+        assertEq(h, address(attacker), "the contract is the holder");
+        _streamPot(2 * P0_USDC);
+
+        uint256[4] memory before = _nftBalances(address(attacker));
+        uint256 allowedAt = block.timestamp + gate.relockCooldownHours() * 1 hours;
+        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__RelockCooldown.selector, allowedAt));
+        attacker.claimAndRelock(2, 1, _bonusTokens(), _zeros());
+
+        // The whole transaction reverted: the lock is intact and no NFT moved.
+        (h,,) = _lockState();
+        assertEq(h, address(attacker), "claim rolled back with the refused relock");
+        assertEq(gate.lockEndedAt(), 0);
+        uint256[4] memory afterB = _nftBalances(address(attacker));
+        for (uint256 id = 0; id <= 3; ++id) {
+            assertEq(afterB[id], before[id], "refused relock leaves the sender's NFTs untouched");
+        }
+
+        // Control: the claim alone succeeds, and the relock succeeds once the cooldown has run.
+        (, uint256 total,, uint256 paidCost,,,,) = batch.previewBatchFor(address(attacker));
+        vm.prank(address(attacker));
+        batch.batchMint(total, 0, address(attacker), paidCost, _bonusTokens(), _zeros());
+        assertEq(gate.lockEndedAt(), block.timestamp);
+        vm.warp(gate.relockAllowedAt());
+        attacker.lock(2, 1);
+        (h,,) = _lockState();
+        assertEq(h, address(attacker), "relock after the cooldown");
+    }
+
+    /// The exact `pns29l1` shape. Predecessor mode (no streamer: batches size from the raw pot), so
+    /// a raw top-up funds the attacker's own public batch in the same transaction, which under the
+    /// gap rule cleared `publicBatchRequired` and let the relock through.
+    function test_Pns29l1_claimTopUpPublicBatchRelock_sameTx_revertsRelockCooldown() public {
+        vm.prank(owner);
+        batch.setNudgeStreamer(address(0));
+        attacker.lock(1, 2);
+        usdc.mint(address(batch), 2 * P0_USDC); // raw pot: 2 steps for the claim
+        assertEq(batch.batchPotSteps(), 2);
+
+        uint256[4] memory before = _nftBalances(address(attacker));
+        uint256 allowedAt = block.timestamp + gate.relockCooldownHours() * 1 hours;
+        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__RelockCooldown.selector, allowedAt));
+        attacker.claimTopUpBatchRelock(IERC20(address(usdc)), 2 * P0_USDC, 2, 1, _bonusTokens(), _zeros());
+
+        (address h,,) = _lockState();
+        assertEq(h, address(attacker), "everything rolled back");
+        uint256[4] memory afterB = _nftBalances(address(attacker));
+        for (uint256 id = 0; id <= 3; ++id) {
+            assertEq(afterB[id], before[id], "refused relock leaves the sender's NFTs untouched");
+        }
+    }
+
+    /// Same-block, separate transactions: the cooldown is time-based, so a relock in the claim's
+    /// block (e.g. a second tx in the same bundle, from any wallet) also fails.
+    function test_SameBlock_secondWallet_revertsRelockCooldown() public {
+        _lock(holder, 1, 2);
+        _streamPot(2 * P0_USDC);
+        _batchAs(holder);
+        uint256 allowedAt = block.timestamp + 1 hours;
+        vm.prank(other);
+        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__RelockCooldown.selector, allowedAt));
+        nft.safeTransferFrom(other, address(gate), 1, 1, "");
+        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__RelockCooldown.selector, allowedAt));
+        attacker.lock(1, 1);
     }
 }

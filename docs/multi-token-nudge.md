@@ -1153,7 +1153,7 @@ the next public batch, and is never counted as `overflowFree`. A public batch (c
 ### 10.3 Every batch calls the gate
 
 Once a gate is set, every batch, public or holder, makes one extra external call. That is how a
-lapsed lock ends and how the gate clears its "public batch required" flag without a keeper. The
+lapsed lock ends (and, story 046, how a lapse starts the relock cooldown) without a keeper. The
 gate is an owner-set, trusted contract; `batchMint` stays `nonReentrant`, so a gate that calls
 back into `batchMint` reverts (`test_ReentrantGate_cannotReenterBatchMint`).
 
@@ -1176,8 +1176,9 @@ fail-closed settle in `unpause()`, `BatchMint__UnpauseSettleFailed`), against th
 24,576 (**436 bytes of margin**, down from 1,529: the next change to this minter must budget for it;
 the predecessor measures 19,258 with the same command). `NudgeStreamerV2` measured 3,291 bytes at story 038 (V1:
 3,211) and 4,523 bytes after story 040's restart minimum and rescues. `StepLockGate` measured 8,600
-bytes before the story 043 escrow rework, and **16,117 bytes after story 045** (the first deploy-profile
-figure since 043/044; 8,459 bytes of margin). Measured with `forge build --sizes --optimize --optimizer-runs 10000 --via-ir`. This repo's
+bytes before the story 043 escrow rework, 16,117 bytes after story 045 (the first deploy-profile
+figure since 043/044), and **16,397 bytes after story 046's relock cooldown** (8,179 bytes of
+margin). The minter is unchanged by story 046 (24,140 bytes re-measured). Measured with `forge build --sizes --optimize --optimizer-runs 10000 --via-ir`. This repo's
 own `foundry.toml` stays on legacy codegen with the optimizer off.
 
 ### 10.6 Batch sizing: the metered pot (story 042)
@@ -1316,9 +1317,9 @@ guard → streamer guard; nothing calls back into the gate.
 | Call | Live lock | No live lock |
 |---|---|---|
 | transfer to the gate by the holder | extend: `reserved += Σ amounts`, all escrowed, nothing burned | — |
-| transfer to the gate by anyone else | revert `StepLock__Locked(holder, reserved)` (the transfer reverts) | new lock, if no lock is recorded and no public batch is pending: one NFT of `ids[0]` burned, the rest escrowed |
-| `authorize` for the holder (claim) | cap `reserved`; `k - 1` escrow to `pendingBurn`, rest owed; lock ends; `publicBatchRequired = true`; `_settle()` | — |
-| `authorize` for anyone else | revert `StepLock__Locked(holder, reserved)` | cap `type(uint256).max`; a recorded (lapsed) lock ends and its whole escrow goes to `pendingBurn`; clears `publicBatchRequired`; `_settle()` |
+| transfer to the gate by anyone else | revert `StepLock__Locked(holder, reserved)` (the transfer reverts) | new lock, if no lock is recorded and the relock cooldown has run (§11.2): one NFT of `ids[0]` burned, the rest escrowed |
+| `authorize` for the holder (claim) | cap `reserved`; `k - 1` escrow to `pendingBurn`, rest owed; lock ends; `lockEndedAt = block.timestamp`; `_settle()` | — |
+| `authorize` for anyone else | revert `StepLock__Locked(holder, reserved)` | cap `type(uint256).max`; a recorded (lapsed) lock ends, its whole escrow goes to `pendingBurn` and `lockEndedAt = block.timestamp` (no lock recorded: nothing written); `_settle()` |
 
 - **The gate only ever burns from `address(this)`.** NFTMinterV2's `burn(holder, ...)` checks no
   approval and no pause, so no function takes a holder / from address to burn from, and a third
@@ -1335,7 +1336,8 @@ guard → streamer guard; nothing calls back into the gate.
   the gate's claim and its accounting, so the lock and its escrow survive.
 - At a (metered) lapse the public, the former holder included, may mint the whole pot (accepted
   natural sniping race, see above), and the lapsed lock's **whole escrow is forfeited and burned**.
-- `clearLock()` (owner) ends a recorded lock and sets `publicBatchRequired`. A **live** lock
+- `clearLock()` (owner) ends a recorded lock and sets `lockEndedAt` (starting the relock cooldown,
+  §11.2). A **live** lock
   (`potSteps() <= reserved`) **refunds its escrow** to the holder (owed, collected with `withdraw`;
   the compulsory NFT stays burned). A **lapsed** lock (`potSteps() > reserved`) **forfeits** its
   whole escrow, exactly as a public batch would (story 044), but only when the holder could have
@@ -1348,18 +1350,43 @@ guard → streamer guard; nothing calls back into the gate.
   `> reserved`, `!minter.paused()`, `minter.lockGate() == address(this)` and `!nftMinter.paused()`;
   otherwise it refunds (§11.6). Audit pns29l4, pns35l1, pns35f1, pns31l1 (clear path).
 
-### 11.2 Gap rule (D2)
+### 11.2 Relock cooldown (story 046; replaced the gap rule D2)
 
-Hardcoded on. After a claim or a `clearLock`, `lock` reverts `StepLock__PublicBatchRequired` until a
-public batch has run. A lapsed lock stays recorded, and `lock` reverts `StepLock__LockRecorded` until
-a public batch ends it. So at least one public batch separates any two locks. Once lapsed, the
-former holder's own batch counts as public.
+After **any** lock ends, by the holder's claim, by a public batch that ends a lapsed lock, or by
+`clearLock()`, the gate records `lockEndedAt = block.timestamp`. A **new** lock, by anyone (the
+previous holder included), reverts `StepLock__RelockCooldown(allowedAt)` while
+`block.timestamp < allowedAt`, where `allowedAt = relockAllowedAt() = lockEndedAt +
+relockCooldownHours * 1 hours`; it succeeds at exactly `allowedAt`. `relockAllowedAt()` is 0 before
+the first lock end, and the first-ever lock is never blocked. A public batch with no lock recorded
+writes nothing. The check sits in the admission sequence exactly where the gap rule's did (after
+`LockRecorded`, new locks only), so **extending a live lock is never blocked**. A lapsed lock still
+stays recorded, and `lock` reverts `StepLock__LockRecorded` until a public batch or `clearLock`
+ends it.
 
-This does **not** stop a holder from claiming and relocking in one transaction: a contract can
-claim, top the raw pot up so its own next batch is public, run that "public" batch and then
-lock again, all atomically. That is audit run 29 **L-01 (`pns29l1`), open and not fixed by
-story 038**; closing it needs caller/block separation in the gate. Earlier text here claimed the
-opposite, which was false.
+The owner sets `relockCooldownHours` in whole hours within `[MIN_RELOCK_COOLDOWN_HOURS,
+MAX_RELOCK_COOLDOWN_HOURS]` = `[1, 168]` (`setRelockCooldownHours`, `RelockCooldownSet(previous,
+current)`, `StepLock__RelockCooldownOutOfRange(hours_)`); it is a constructor argument too (the
+deploy default is 1). 0 is refused because it would restore same-transaction claim-and-relock; 168
+(one week) refuses typos. The setter is not gated by pause or `enabled`. A change applies at once,
+including to a cooldown already running: the gate stores `lockEndedAt`, not a deadline, so
+shortening opens a running cooldown early and lengthening extends it (beta tuning, R3). The
+cooldown is global, not per holder, because a per-holder cooldown falls to a second wallet (claim
+from A, relock from B in the same bundle) (R4). A lapse starts it too, so the rule is uniform (R2).
+
+**This closes audit run 29 L-01 (`pns29l1`).** The gap rule it replaced never stopped a holder from
+claiming and relocking in one transaction: a contract could claim, top the raw pot up so its own
+next batch was public, run that "public" batch (clearing the flag) and lock again, all atomically.
+Because the cooldown is time-based and is at least one hour, no new lock can happen in the
+transaction, or the block, that ended a lock. Pinned by
+`StepLockGateRelockCooldownRegressionTest` (`test_SmartWallet_claimAndRelock_sameTx_revertsRelockCooldown`,
+`test_Pns29l1_claimTopUpPublicBatchRelock_sameTx_revertsRelockCooldown`,
+`test_SameBlock_secondWallet_revertsRelockCooldown`) and the escrow invariant
+`invariant_6_newLockRespectsRelockCooldown`.
+
+**Accepted residual risks (not fixed):** the reopening at `allowedAt` becomes a priority-fee race
+that the UI and every bot can aim at (the time is public); no public step is guaranteed between two
+locks if one party keeps winning that race (raising the cooldown is the lever); `block.timestamp`
+drift of seconds is negligible against a cooldown of at least one hour.
 
 ### 11.3 `enable()` guard (§6, D8)
 
@@ -1450,11 +1477,13 @@ All owner parameters are constructor arguments (no silent defaults): the ERC1155
 (story 043; production passes the NFTMinterV2 address, since NFTMinterV2 is itself the ERC1155,
 and the phStaging2 deploy must assert `nftToken == nftMinter`; tests pass a separate mock), accepted
 indices (rejecting 0 and the step index), `maxReservedSteps` (below `maxFreePerBatch`; lowering it
-keeps an existing reservation but blocks extension), `maxPriceSpreadBps`. The plan's D1 values are
-1/2/3, 10 and 10; the phStaging2 deploy scripts pass them. Runtime size in this repo's build
-(optimizer off): 20,825 bytes after story 045 (20,291 after story 044's lapsed-clear forfeit, 19,773 after story 043's
-escrow, 11,335 after story 039). Deploy profile (optimizer on, 10,000 runs, via_ir): 16,117 bytes
-after story 045 (§10.5).
+keeps an existing reservation but blocks extension), `maxPriceSpreadBps`, and (story 046, the LAST
+argument) `relockCooldownHours_` within `[1, 168]` (§11.2). The plan's D1 values are 1/2/3, 10 and
+10, and the relock-cooldown plan's deploy value is 1 hour; the phStaging2 deploy scripts pass them. Runtime size in this repo's build
+(optimizer off): 21,235 bytes after story 046's relock cooldown (3,341 bytes of margin; 20,825 after
+story 045, 20,291 after story 044's lapsed-clear forfeit, 19,773 after story 043's
+escrow, 11,335 after story 039). Deploy profile (optimizer on, 10,000 runs, via_ir): 16,397 bytes
+after story 046 (16,117 after story 045) (§10.5).
 
 ### 11.6 Escrow, claim / lapse / clear accounting, settle, withdraw (story 043)
 
@@ -1479,7 +1508,8 @@ hand the holder the refund the lapse already took away.
 3. Every id accepted (`StepLock__IndexNotAccepted`), every amount non-zero and `Σ amounts > 0`
    (`StepLock__ZeroSteps`).
 4. Story 037's admission sequence, unchanged: `enabled`, active gate (039), `sweepUnmetered` (041),
-   live/extend vs new (`Locked`, `LockRecorded`, `PublicBatchRequired`), `ExceedsMaxReserved`,
+   live/extend vs new (`Locked`, `LockRecorded`, `RelockCooldown` (story 046, new locks only; it
+   took the gap rule's slot)), `ExceedsMaxReserved`,
    `ExceedsMaxFreePerBatch`, the `batchPotSteps` backstop (041/042), the metered `WouldBeLapsed`.
 5. Effects: the lock and the escrow.
 6. A **new** lock burns one NFT of `ids[0]` from the gate's own balance; this burn must succeed, or
@@ -1525,8 +1555,8 @@ broken minter view refunds rather than bricking the owner's lever; `paused()` / 
 revert the clear, never forfeit). Accepted: the owner can force a refund of a genuinely lapsed lock
 (e.g. gas-starving the `potSteps()` call); owner-only, holder-favouring, nobody gains. `lockInfo()`
 still reverts whenever `potSteps()` reverts (consumers depend on its shape); `clearLock` is safe
-regardless. `clearLock` is `nonReentrant` (shared guard). Both branches set `publicBatchRequired`.
-No event signature changed.
+regardless. `clearLock` is `nonReentrant` (shared guard). Both branches set `lockEndedAt`, starting
+the relock cooldown (story 046; before it, both set the gap-rule flag). No event signature changed.
 
 **Settle.** `authorize` only does accounting and then runs an internal `_settle()` that tries each
 pending index's `nftMinter.burn(address(this), id, amount)` in its own try/catch. Success zeroes it

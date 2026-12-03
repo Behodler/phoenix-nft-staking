@@ -59,6 +59,9 @@ contract StepLockEscrowHandler is Test {
     uint256 public protectedForfeitViolations;
     /// @dev The holder of a lock that was live at the pause, until the first unpaused moment.
     address public protectedHolder;
+    /// @dev Story 046: a NEW lock (no lock recorded before it) admitted inside the relock cooldown.
+    uint256 public cooldownViolations;
+    uint256 public newLocks;
 
     constructor(Refs memory refs, address[] memory actors_, address[] memory bonus, uint256[] memory zeroMins) {
         r = refs;
@@ -109,6 +112,19 @@ contract StepLockEscrowHandler is Test {
         }
     }
 
+    function _noLockRecorded() internal view returns (bool) {
+        (address h,,) = r.gate.lockInfo();
+        return h == address(0);
+    }
+
+    /// @dev Story 046: a successful NEW lock always satisfies the relock cooldown.
+    function _checkCooldown(bool fresh) internal {
+        if (!fresh) return;
+        ++newLocks;
+        uint256 ended = r.gate.lockEndedAt();
+        if (ended != 0 && block.timestamp < r.gate.relockAllowedAt()) ++cooldownViolations;
+    }
+
     // ---- actions ----
 
     function lockOne(uint256 actorSeed, uint256 idSeed, uint256 amtSeed) external {
@@ -116,11 +132,13 @@ contract StepLockEscrowHandler is Test {
         uint256 id = 1 + (idSeed % 3);
         uint256 amt = 1 + (amtSeed % 4);
         if (r.nft.balanceOf(a, id) < amt) return;
+        bool fresh = _noLockRecorded();
         vm.prank(a);
         try r.nft.safeTransferFrom(a, address(r.gate), id, amt, "") {
             deposited[id] += amt;
             expectedBalance[a][id] -= amt;
             ++locks;
+            _checkCooldown(fresh);
         } catch {}
     }
 
@@ -135,6 +153,7 @@ contract StepLockEscrowHandler is Test {
         amts[0] = 1 + (amtSeed % 2);
         amts[1] = 1 + ((amtSeed >> 8) % 2);
         if (r.nft.balanceOf(a, id0) < amts[0] || r.nft.balanceOf(a, id1) < amts[1]) return;
+        bool fresh = _noLockRecorded();
         vm.prank(a);
         try r.nft.safeBatchTransferFrom(a, address(r.gate), ids, amts, "") {
             for (uint256 i; i < 2; ++i) {
@@ -142,6 +161,7 @@ contract StepLockEscrowHandler is Test {
                 expectedBalance[a][ids[i]] -= amts[i];
             }
             ++locks;
+            _checkCooldown(fresh);
         } catch {}
     }
 
@@ -379,6 +399,11 @@ contract StepLockGateEscrowInvariantTest is StepLockGateIntegrationFixture {
                 assertEq(nft.balanceOf(a[i], id), handler.expectedBalance(a[i], id), "actor balance");
             }
         }
+    }
+
+    /// @dev Story 046: a new lock is admitted only once `lockEndedAt == 0` or the cooldown has run.
+    function invariant_6_newLockRespectsRelockCooldown() public view {
+        assertEq(handler.cooldownViolations(), 0, "a new lock inside the relock cooldown");
     }
 
     function invariant_escrowMatchesLock() public view {
