@@ -144,7 +144,7 @@ contract StepLockGateH01RegressionTest is StepLockGateIntegrationFixture {
         assertGt(kendu.balanceOf(recipient), 0, "holder collects the Kendu bonus stream");
         (address h,,) = gate.lockInfo();
         assertEq(h, address(0), "lock ended by the claim");
-        assertTrue(gate.publicBatchRequired());
+        assertEq(gate.lockEndedAt(), block.timestamp, "claim starts the relock cooldown (story 046)");
     }
 
     // ---------------------------------------------------------------------
@@ -253,6 +253,7 @@ contract StepLockGateH01RegressionTest is StepLockGateIntegrationFixture {
         vm.expectEmit(address(gate));
         emit LockClaimed(holder, R, K_EARLY, K_EARLY, R - K_EARLY);
         (, uint256 free,) = _batchAs(holder);
+        uint256 claimedAt = block.timestamp;
         assertEq(free, K_EARLY, "holder's batch: the metered k steps, no donated USDC");
         (, uint256 buffer1,,) = streamer.streams(address(batch), address(usdc));
         assertEq(buffer1, buffer0 - pending0 + donation, "the donation is in the stream buffer");
@@ -265,6 +266,8 @@ contract StepLockGateH01RegressionTest is StepLockGateIntegrationFixture {
         assertGe(po.free, 1, "the streamed donation funds a public batch");
         (, uint256 freeOther,) = _batchAs(other);
         assertEq(freeOther, po.free);
-        assertFalse(gate.publicBatchRequired(), "public batch cleared the gap rule");
+        // Story 046: the gap rule is gone; the claim's cooldown is still the one on record (a
+        // public batch with no lock recorded neither starts nor clears it).
+        assertEq(gate.relockAllowedAt(), claimedAt + gate.relockCooldownHours() * 1 hours, "cooldown from the claim");
     }
 }

@@ -57,7 +57,8 @@ contract StepLockGateActiveGateRegressionTest is StepLockGateIntegrationFixture 
             IERC1155(address(nft)),
             accepted,
             10,
-            10
+            10,
+            1
         );
         burnable.setAuthorizedBurner(address(gate2), true);
     }

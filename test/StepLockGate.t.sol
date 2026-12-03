@@ -75,6 +75,7 @@ contract StepLockGateTest is Test {
     event MaxReservedStepsSet(uint256 previous, uint256 current);
     event MaxPriceSpreadBpsSet(uint256 previous, uint256 current);
     event PauserChanged(address indexed previousPauser, address indexed newPauser);
+    event RelockCooldownSet(uint256 previous, uint256 current);
 
     StepLockGate internal gate;
     MockStepLockMinter internal batch;
@@ -92,6 +93,8 @@ contract StepLockGateTest is Test {
     uint256 internal constant MAX_FREE = 50;
     uint256 internal constant MAX_RESERVED = 10;
     uint256 internal constant SPREAD_BPS = 10;
+    /// @dev Story 046: the relock cooldown every fixture deploys with (the deploy default).
+    uint256 internal constant RELOCK_HOURS = 1;
 
     // D8 realistic numbers: protocol NFTs in USDC (6 dp), step in USDS (18 dp).
     uint256 internal constant EYE_PRICE = 10.957e6;
@@ -145,7 +148,8 @@ contract StepLockGateTest is Test {
             IERC1155(address(nft)),
             indices,
             maxReserved,
-            spread
+            spread,
+            RELOCK_HOURS
         );
     }
 
@@ -255,7 +259,11 @@ contract StepLockGateTest is Test {
         assertEq(gate.maxPriceSpreadBps(), SPREAD_BPS);
         assertEq(gate.NFTS_PER_STEP(), 1);
         assertFalse(gate.enabled(), "disabled at deploy");
-        assertFalse(gate.publicBatchRequired());
+        assertEq(gate.relockCooldownHours(), RELOCK_HOURS, "relock cooldown stored");
+        assertEq(gate.lockEndedAt(), 0, "no lock has ended yet");
+        assertEq(gate.relockAllowedAt(), 0, "relockAllowedAt is 0 before the first lock end");
+        assertEq(gate.MIN_RELOCK_COOLDOWN_HOURS(), 1);
+        assertEq(gate.MAX_RELOCK_COOLDOWN_HOURS(), 168);
         assertTrue(gate.acceptedIndex(1));
         assertTrue(gate.acceptedIndex(2));
         assertTrue(gate.acceptedIndex(3));
@@ -275,13 +283,13 @@ contract StepLockGateTest is Test {
         INFTMinterV2 m = INFTMinterV2(address(nftMinter));
         IStepLockMinter b = IStepLockMinter(address(batch));
         vm.expectRevert(StepLockGate.StepLock__ZeroAddress.selector);
-        new StepLockGate(owner, IStepLockMinter(address(0)), m, t, idx, 10, 10);
+        new StepLockGate(owner, IStepLockMinter(address(0)), m, t, idx, 10, 10, 1);
         vm.expectRevert(StepLockGate.StepLock__ZeroAddress.selector);
-        new StepLockGate(owner, b, INFTMinterV2(address(0)), t, idx, 10, 10);
+        new StepLockGate(owner, b, INFTMinterV2(address(0)), t, idx, 10, 10, 1);
         vm.expectRevert(StepLockGate.StepLock__ZeroAddress.selector);
-        new StepLockGate(owner, b, m, IERC1155(address(0)), idx, 10, 10);
+        new StepLockGate(owner, b, m, IERC1155(address(0)), idx, 10, 10, 1);
         vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableInvalidOwner.selector, address(0)));
-        new StepLockGate(address(0), b, m, t, idx, 10, 10);
+        new StepLockGate(address(0), b, m, t, idx, 10, 10, 1);
     }
 
     function test_Constructor_maxReservedAtOrAboveMaxFree_reverts() public {
@@ -350,7 +358,8 @@ contract StepLockGateTest is Test {
             IERC1155(address(hookNft)),
             _indices123(),
             MAX_RESERVED,
-            SPREAD_BPS
+            SPREAD_BPS,
+            RELOCK_HOURS
         );
         vm.expectRevert(); // HookMockERC1155 wraps the gate's StepLock__MintRejected
         hookNft.mint(address(g), 1, 1);
@@ -652,25 +661,101 @@ contract StepLockGateTest is Test {
     }
 
     // =====================================================================
-    // 4. Gap rule (D2)
+    // 4. Relock cooldown (story 046; replaces the gap rule D2)
     // =====================================================================
 
-    function test_GapRule_noNewLockAfterClaim_untilPublicBatch() public {
+    /// @dev Expect the next lock by `who` to revert `RelockCooldown(allowedAt)` and leave the
+    ///      sender's NFTs untouched.
+    function _expectCooldownRefusal(address who, uint256 index, uint256 steps, uint256 allowedAt) internal {
+        uint256[6] memory before = _balances(who);
+        vm.prank(who);
+        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__RelockCooldown.selector, allowedAt));
+        nft.safeTransferFrom(who, address(gate), index, steps, "");
+        _assertBalancesEq(_balances(who), before, "refused lock leaves the sender's NFTs untouched");
+    }
+
+    function test_Cooldown_claimStartsCooldown_anyoneBlockedUntilAllowedAt() public {
         _enable();
         _lock(alice, 1, 2);
+        uint256 endedAt = block.timestamp;
         _claim(alice, 2);
-        batch.setPotSteps(0);
-        batch.setBatchPotSteps(0);
-        vm.prank(bob);
-        vm.expectRevert(StepLockGate.StepLock__PublicBatchRequired.selector);
-        nft.safeTransferFrom(bob, address(gate), 1, 1, "");
-        _authorize(carol, 0); // public batch
+        assertEq(gate.lockEndedAt(), endedAt, "claim records lockEndedAt");
+        uint256 allowedAt = endedAt + RELOCK_HOURS * 1 hours;
+        assertEq(gate.relockAllowedAt(), allowedAt);
+        _setPot(0);
+        // Same block: nobody, previous holder included.
+        _expectCooldownRefusal(bob, 1, 1, allowedAt);
+        _expectCooldownRefusal(alice, 1, 1, allowedAt);
+        // A public batch no longer opens the gate (the gap rule is gone).
+        _authorize(carol, 0);
+        _expectCooldownRefusal(bob, 1, 1, allowedAt);
+        // One second short.
+        vm.warp(allowedAt - 1);
+        _expectCooldownRefusal(bob, 1, 1, allowedAt);
+        _expectCooldownRefusal(alice, 1, 1, allowedAt);
+        // Exactly at allowedAt (strict `<`).
+        vm.warp(allowedAt);
         _lock(bob, 1, 1);
         (address holder,) = _lockState();
         assertEq(holder, bob);
     }
 
-    function test_GapRule_lapsedUnendedLock_blocksUntilPublicBatchEndsIt() public {
+    function test_Cooldown_previousHolderCanRelockAtAllowedAt() public {
+        _enable();
+        _lock(alice, 1, 2);
+        _claim(alice, 2);
+        _setPot(0);
+        vm.warp(gate.relockAllowedAt());
+        _lock(alice, 2, 1);
+        (address holder,) = _lockState();
+        assertEq(holder, alice);
+    }
+
+    function test_Cooldown_firstEverLock_notBlocked() public {
+        assertEq(gate.lockEndedAt(), 0);
+        _enable();
+        _lock(alice, 1, 1);
+        (address holder,) = _lockState();
+        assertEq(holder, alice);
+    }
+
+    function test_Cooldown_publicBatchEndingLapsedLock_startsCooldown() public {
+        _enable();
+        _lock(alice, 1, 2);
+        vm.warp(block.timestamp + 5 hours);
+        batch.setPotSteps(3);
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__LockRecorded.selector, alice));
+        nft.safeTransferFrom(bob, address(gate), 1, 5, "");
+        uint256 endedAt = block.timestamp;
+        _authorize(carol, 3); // public batch ends the lapsed lock (R2)
+        assertEq(gate.lockEndedAt(), endedAt, "lapse-ending public batch records lockEndedAt");
+        uint256 allowedAt = endedAt + RELOCK_HOURS * 1 hours;
+        _setPot(0);
+        // The lapse-ending batch's sender cannot lock in the same block / bundle either.
+        _expectCooldownRefusal(carol, 1, 1, allowedAt);
+        _expectCooldownRefusal(bob, 1, 1, allowedAt);
+        vm.warp(allowedAt);
+        _lock(bob, 1, 1);
+        (address holder,) = _lockState();
+        assertEq(holder, bob);
+    }
+
+    function test_Cooldown_publicBatchWithNoLock_leavesLockEndedAtUnchanged() public {
+        // Never-ended: stays 0.
+        _authorize(bob, 0);
+        assertEq(gate.lockEndedAt(), 0, "no-lock public batch writes nothing");
+        _enable();
+        _lock(alice, 1, 2);
+        uint256 endedAt = block.timestamp;
+        _claim(alice, 2);
+        vm.warp(block.timestamp + 30 minutes);
+        _authorize(bob, 0);
+        assertEq(gate.lockEndedAt(), endedAt, "no-lock public batch does not restart the cooldown");
+        assertEq(gate.relockAllowedAt(), endedAt + 1 hours);
+    }
+
+    function test_Cooldown_lapsedUnendedLock_blocksUntilPublicBatchEndsIt_thenCooldown() public {
         _enable();
         _lock(alice, 1, 2);
         batch.setPotSteps(3);
@@ -678,10 +763,177 @@ contract StepLockGateTest is Test {
         vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__LockRecorded.selector, alice));
         nft.safeTransferFrom(bob, address(gate), 1, 5, "");
         _authorize(carol, 3);
-        batch.setPotSteps(0);
+        _setPot(0);
+        vm.warp(gate.relockAllowedAt());
         _lock(bob, 1, 1);
         (address holder,) = _lockState();
         assertEq(holder, bob);
+    }
+
+    function test_Cooldown_extensionNeverBlocked_evenRightAfterAPreviousLockEnded() public {
+        _enable();
+        _lock(alice, 1, 2);
+        _claim(alice, 2);
+        _setPot(0);
+        vm.warp(gate.relockAllowedAt());
+        _lock(bob, 1, 2);
+        // Owner lengthens the cooldown so the previous end is "running" again: extension still passes.
+        vm.prank(owner);
+        gate.setRelockCooldownHours(168);
+        assertGt(gate.relockAllowedAt(), block.timestamp, "a cooldown is running");
+        _lock(bob, 2, 3);
+        (address holder, uint256 reserved) = _lockState();
+        assertEq(holder, bob);
+        assertEq(reserved, 5, "extension admitted inside a running cooldown");
+    }
+
+    function test_Cooldown_clearLock_live_setsLockEndedAt() public {
+        _enable();
+        _lock(alice, 1, 3);
+        vm.warp(block.timestamp + 2 hours);
+        vm.prank(owner);
+        gate.clearLock();
+        assertEq(gate.lockEndedAt(), block.timestamp, "live clear records lockEndedAt");
+        _expectCooldownRefusal(bob, 1, 1, block.timestamp + 1 hours);
+    }
+
+    function test_Cooldown_clearLock_lapsed_setsLockEndedAt() public {
+        _enable();
+        _lock(alice, 1, 3);
+        vm.warp(block.timestamp + 2 hours);
+        _setPot(4);
+        vm.prank(owner);
+        gate.clearLock();
+        assertEq(gate.lockEndedAt(), block.timestamp, "lapsed clear records lockEndedAt");
+        _setPot(0);
+        _expectCooldownRefusal(bob, 1, 1, block.timestamp + 1 hours);
+    }
+
+    // ---------------------------------------------------------------------
+    // Setter / constructor / view
+    // ---------------------------------------------------------------------
+
+    function test_SetRelockCooldownHours_bounds() public {
+        vm.startPrank(owner);
+        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__RelockCooldownOutOfRange.selector, 0));
+        gate.setRelockCooldownHours(0);
+        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__RelockCooldownOutOfRange.selector, 169));
+        gate.setRelockCooldownHours(169);
+        gate.setRelockCooldownHours(168);
+        assertEq(gate.relockCooldownHours(), 168);
+        gate.setRelockCooldownHours(1);
+        assertEq(gate.relockCooldownHours(), 1);
+        vm.stopPrank();
+    }
+
+    function test_SetRelockCooldownHours_onlyOwner() public {
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, alice));
+        gate.setRelockCooldownHours(2);
+    }
+
+    function test_SetRelockCooldownHours_emits() public {
+        vm.expectEmit(address(gate));
+        emit RelockCooldownSet(RELOCK_HOURS, 24);
+        vm.prank(owner);
+        gate.setRelockCooldownHours(24);
+        vm.expectEmit(address(gate));
+        emit RelockCooldownSet(24, 3);
+        vm.prank(owner);
+        gate.setRelockCooldownHours(3);
+    }
+
+    function test_SetRelockCooldownHours_worksWhilePausedAndNotEnabled() public {
+        assertFalse(gate.enabled());
+        vm.prank(pauser);
+        gate.pause();
+        vm.prank(owner);
+        gate.setRelockCooldownHours(12);
+        assertEq(gate.relockCooldownHours(), 12);
+        _enable();
+        vm.prank(owner);
+        gate.setRelockCooldownHours(13);
+        assertEq(gate.relockCooldownHours(), 13);
+    }
+
+    function test_SetRelockCooldownHours_shorteningOpensRunningCooldownAtOnce() public {
+        vm.prank(owner);
+        gate.setRelockCooldownHours(10);
+        _enable();
+        _lock(alice, 1, 2);
+        uint256 endedAt = block.timestamp;
+        _claim(alice, 2);
+        _setPot(0);
+        vm.warp(endedAt + 3 hours);
+        _expectCooldownRefusal(bob, 1, 1, endedAt + 10 hours);
+        vm.prank(owner);
+        gate.setRelockCooldownHours(2);
+        assertEq(gate.relockAllowedAt(), endedAt + 2 hours, "tracks the live duration");
+        _lock(bob, 1, 1);
+        (address holder,) = _lockState();
+        assertEq(holder, bob);
+    }
+
+    function test_SetRelockCooldownHours_lengtheningExtendsRunningCooldown() public {
+        _enable();
+        _lock(alice, 1, 2);
+        uint256 endedAt = block.timestamp;
+        _claim(alice, 2);
+        _setPot(0);
+        vm.prank(owner);
+        gate.setRelockCooldownHours(6);
+        vm.warp(endedAt + 1 hours); // the old allowedAt
+        _expectCooldownRefusal(bob, 1, 1, endedAt + 6 hours);
+        vm.warp(endedAt + 6 hours);
+        _lock(bob, 1, 1);
+        (address holder,) = _lockState();
+        assertEq(holder, bob);
+    }
+
+    function test_Constructor_relockCooldownOutOfRange_reverts() public {
+        uint256[] memory idx = _indices123();
+        IERC1155 t = IERC1155(address(nft));
+        INFTMinterV2 m = INFTMinterV2(address(nftMinter));
+        IStepLockMinter b = IStepLockMinter(address(batch));
+        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__RelockCooldownOutOfRange.selector, 0));
+        new StepLockGate(owner, b, m, t, idx, 10, 10, 0);
+        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__RelockCooldownOutOfRange.selector, 169));
+        new StepLockGate(owner, b, m, t, idx, 10, 10, 169);
+        StepLockGate g = new StepLockGate(owner, b, m, t, idx, 10, 10, 168);
+        assertEq(g.relockCooldownHours(), 168);
+    }
+
+    function test_Constructor_emitsRelockCooldownSet() public {
+        uint256[] memory idx = _indices123();
+        vm.expectEmit(false, false, false, true);
+        emit RelockCooldownSet(0, 7);
+        StepLockGate g = new StepLockGate(
+            owner,
+            IStepLockMinter(address(batch)),
+            INFTMinterV2(address(nftMinter)),
+            IERC1155(address(nft)),
+            idx,
+            10,
+            10,
+            7
+        );
+        assertEq(g.relockCooldownHours(), 7);
+    }
+
+    function test_RelockAllowedAt_tracksLockEndAndSetter() public {
+        assertEq(gate.relockAllowedAt(), 0);
+        vm.prank(owner);
+        gate.setRelockCooldownHours(5);
+        assertEq(gate.relockAllowedAt(), 0, "still 0 before any lock end");
+        _enable();
+        vm.warp(block.timestamp + 1 days);
+        _lock(alice, 1, 2);
+        _claim(alice, 2);
+        uint256 endedAt = block.timestamp;
+        assertEq(gate.relockAllowedAt(), endedAt + 5 * 3600);
+        vm.prank(owner);
+        gate.setRelockCooldownHours(168);
+        assertEq(gate.relockAllowedAt(), endedAt + 168 * 3600);
     }
 
     // =====================================================================
@@ -702,14 +954,17 @@ contract StepLockGateTest is Test {
         gate.authorize(bob, 4);
     }
 
-    function test_Authorize_noLock_returnsMax_clearsFlag() public {
+    function test_Authorize_noLock_returnsMax_leavesLockEndedAt() public {
         assertEq(_authorize(bob, 0), type(uint256).max);
+        assertEq(gate.lockEndedAt(), 0);
         _enable();
         _lock(alice, 1, 2);
         _claim(alice, 1);
-        assertTrue(gate.publicBatchRequired());
+        uint256 endedAt = gate.lockEndedAt();
+        assertEq(endedAt, block.timestamp, "claim sets lockEndedAt");
+        vm.warp(block.timestamp + 10 minutes);
         assertEq(_authorize(bob, 1), type(uint256).max);
-        assertFalse(gate.publicBatchRequired());
+        assertEq(gate.lockEndedAt(), endedAt, "no-lock public batch leaves lockEndedAt");
     }
 
     /// Worked example: lock 1 → 1 burned (claim or lapse alike, nothing in escrow).
@@ -795,6 +1050,7 @@ contract StepLockGateTest is Test {
 
         nftMinter.setAuthorizedBurner(address(gate), true);
         batch.setPotSteps(0);
+        vm.warp(gate.relockAllowedAt()); // story 046: the lapse-ending batch started the cooldown
         _lock(bob, 2, 7);
         assertEq(_burnedAll(), 2, "two compulsory burns so far");
 
@@ -854,6 +1110,7 @@ contract StepLockGateTest is Test {
         _authorize(carol, 0);
         batch.setPotSteps(0);
         batch.setBatchPotSteps(0);
+        vm.warp(gate.relockAllowedAt()); // story 046: the claim started the cooldown
         _lock(bob, 2, 6);
         batch.setMaxFreePerBatch(2);
         batch.setPotSteps(6);
@@ -869,6 +1126,7 @@ contract StepLockGateTest is Test {
         batch.setMaxFreePerBatch(MAX_FREE);
         batch.setPotSteps(0);
         batch.setBatchPotSteps(0);
+        vm.warp(gate.relockAllowedAt()); // story 046: the claim started the cooldown
         _lock(carol, 3, 3);
         batch.setPotSteps(2);
         batch.setBatchPotSteps(9);
@@ -1075,7 +1333,7 @@ contract StepLockGateTest is Test {
     // 8. clearLock
     // =====================================================================
 
-    function test_ClearLock_refundsEscrow_setsFlag() public {
+    function test_ClearLock_refundsEscrow_startsCooldown() public {
         vm.prank(owner);
         vm.expectRevert(StepLockGate.StepLock__NoLock.selector);
         gate.clearLock();
@@ -1091,7 +1349,7 @@ contract StepLockGateTest is Test {
         gate.clearLock();
         (address holder,) = _lockState();
         assertEq(holder, address(0));
-        assertTrue(gate.publicBatchRequired());
+        assertEq(gate.lockEndedAt(), block.timestamp, "clear starts the relock cooldown");
         assertEq(gate.owed(alice, 1), 1);
         assertEq(gate.owed(alice, 2), 2);
         assertEq(_burnedAll(), 1, "compulsory NFT stays burned");
@@ -1126,7 +1384,7 @@ contract StepLockGateTest is Test {
         assertEq(_burned(1), 3, "all 3 burned in total");
         assertEq(nft.balanceOf(address(gate), 1), 0);
         assertEq(_escrowTotal(), 0);
-        assertTrue(gate.publicBatchRequired());
+        assertEq(gate.lockEndedAt(), block.timestamp, "clear starts the relock cooldown");
         _assertAccounting("lapsed clear");
     }
 
@@ -1145,7 +1403,7 @@ contract StepLockGateTest is Test {
         assertEq(gate.owed(alice, 1), 2, "live lock refunded");
         assertEq(gate.totalOwed(1), 2);
         assertEq(_burned(1), 1, "only the compulsory NFT burned");
-        assertTrue(gate.publicBatchRequired());
+        assertEq(gate.lockEndedAt(), block.timestamp, "clear starts the relock cooldown");
         _assertAccounting("boundary live");
     }
 
@@ -1166,7 +1424,7 @@ contract StepLockGateTest is Test {
         assertEq(gate.owed(alice, 1), 0, "lapsed lock forfeited");
         assertEq(gate.totalOwed(1), 0);
         assertEq(_burned(1), 3);
-        assertTrue(gate.publicBatchRequired());
+        assertEq(gate.lockEndedAt(), block.timestamp, "clear starts the relock cooldown");
         _assertAccounting("boundary lapsed");
     }
 
@@ -1220,7 +1478,7 @@ contract StepLockGateTest is Test {
         assertEq(gate.owed(alice, 1), 2, "refund on revert");
         assertEq(gate.totalOwed(1), 2);
         assertEq(_burned(1), 1, "only the compulsory NFT burned");
-        assertTrue(gate.publicBatchRequired());
+        assertEq(gate.lockEndedAt(), block.timestamp, "clear starts the relock cooldown");
         _assertAccounting("pot revert");
     }
 
@@ -1237,7 +1495,7 @@ contract StepLockGateTest is Test {
         assertEq(gate.totalOwed(1), 2, label);
         assertEq(gate.pendingBurn(1), 0, label);
         assertEq(_burned(1), 1, label);
-        assertTrue(gate.publicBatchRequired(), label);
+        assertEq(gate.lockEndedAt(), block.timestamp, label);
         _assertAccounting(label);
     }
 
@@ -1303,18 +1561,24 @@ contract StepLockGateTest is Test {
         _assertAccounting("all conditions met");
     }
 
-    /// The gap rule still holds after a lapsed clear: a public batch must happen before a new lock.
-    function test_ClearLock_lapsed_gapRule_thenNewLock() public {
+    /// Story 046: the relock cooldown holds after a lapsed clear; a public batch does not open it,
+    /// only time does.
+    function test_ClearLock_lapsed_cooldown_thenNewLock() public {
         _enable();
         _lock(alice, 1, 3);
         batch.setPotSteps(5);
         vm.prank(owner);
         gate.clearLock();
+        uint256 allowedAt = block.timestamp + RELOCK_HOURS * 1 hours;
         batch.setPotSteps(0);
         vm.prank(bob);
-        vm.expectRevert(StepLockGate.StepLock__PublicBatchRequired.selector);
+        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__RelockCooldown.selector, allowedAt));
         nft.safeTransferFrom(bob, address(gate), 2, 2, "");
         assertEq(_authorize(carol, 0), type(uint256).max);
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(StepLockGate.StepLock__RelockCooldown.selector, allowedAt));
+        nft.safeTransferFrom(bob, address(gate), 2, 2, "");
+        vm.warp(allowedAt);
         _lock(bob, 2, 2);
         (address holder, uint256 reserved) = _lockState();
         assertEq(holder, bob);
@@ -1373,11 +1637,13 @@ contract StepLockGateTest is Test {
         _authorize(carol, 0); // public batch
         batch.setPotSteps(0);
         batch.setBatchPotSteps(0);
+        vm.warp(gate.relockAllowedAt()); // story 046: the claim started the cooldown
         _lock(alice, 1, 3);
         batch.setPotSteps(4);
         _authorize(alice, 4); // lapse
         gate.settle();
         batch.setPotSteps(0);
+        vm.warp(gate.relockAllowedAt()); // story 046: the lapse started the cooldown
         _lock(alice, 2, 2);
         vm.prank(owner);
         gate.clearLock();
