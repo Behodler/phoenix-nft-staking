@@ -71,9 +71,19 @@ import {IStepLockMinter} from "./interfaces/IStepLockMinter.sol";
 ///         lowering it below a live reservation. The minter computes
 ///         `free = min(potFree, maxFreePerBatch, reserved)`, so `k == free`.
 ///
-///         Gap rule (D2, hardcoded): after a lock ends by claim or by `clearLock`, no new lock can
-///         start until a public batch has happened; a lapsed lock stays recorded (and blocks new
-///         locks) until a public batch ends it.
+///         RELOCK COOLDOWN (story 046; replaces the hardcoded gap rule D2): after ANY lock ends (the
+///         holder's claim, a lapse-ending public batch, or `clearLock`), nobody, previous holder or
+///         anyone else, may open a NEW lock until `lockEndedAt + relockCooldownHours * 1 hours`
+///         (`relockAllowedAt()`). The owner sets the duration in whole hours within
+///         `[MIN_RELOCK_COOLDOWN_HOURS, MAX_RELOCK_COOLDOWN_HOURS]` = `[1, 168]`; a change applies at
+///         once, to a cooldown already running too (the gate stores `lockEndedAt`, not a deadline).
+///         Extending a live lock is never blocked. The cooldown is time-based, so no relock can
+///         happen in the transaction (or block) that ended a lock: this closes audit run 29 L-01
+///         `pns29l1` (atomic claim, raw top-up, own public batch, relock), which the gap rule never
+///         did. Accepted residuals: the reopening becomes a priority-fee race; no public step is
+///         guaranteed between locks if one party keeps winning it (raise the cooldown); timestamp
+///         drift of seconds is negligible against >= 1 hour. A lapsed lock still stays recorded (and
+///         blocks new locks) until a public batch or `clearLock` ends it.
 ///
 ///         `enable()` refuses to switch the gate on until every accepted protocol NFT is priced
 ///         within `maxPriceSpreadBps` of the others and the step price exceeds the highest of them
@@ -122,6 +132,11 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, ERC1
     uint256 public constant PRICE_SCALE = 1e12;
     /// @notice Basis-point denominator.
     uint256 public constant BPS = 10_000;
+    /// @notice Lower bound of `relockCooldownHours` (story 046, R1). 0 would restore same-transaction
+    ///         claim-and-relock.
+    uint256 public constant MIN_RELOCK_COOLDOWN_HOURS = 1;
+    /// @notice Upper bound of `relockCooldownHours` (story 046, R1): one week; refuses typos.
+    uint256 public constant MAX_RELOCK_COOLDOWN_HOURS = 168;
 
     /// @notice The live lock. "Recorded" means `holder != address(0)`. `reserved` is the lock's
     ///         total steps, INCLUDING the compulsory NFT burned at lock time (escrow = reserved - 1).
@@ -150,8 +165,12 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, ERC1
     uint256 public maxPriceSpreadBps;
     /// @notice Whether locking is open. `false` at deploy; only `enable()` sets it.
     bool public enabled;
-    /// @notice Set when a lock ends by claim or `clearLock`; cleared by the next public batch.
-    bool public publicBatchRequired;
+    /// @notice Relock cooldown in whole hours (story 046), within `[1, 168]`. Owner-set; applies
+    ///         to a running cooldown at once.
+    uint256 public relockCooldownHours;
+    /// @notice `block.timestamp` of the most recent lock end (claim, lapse-ending public batch or
+    ///         `clearLock`); 0 until the first lock ends.
+    uint256 public lockEndedAt;
     /// @notice Address authorised to pause/unpause via the global pauser.
     address public pauser;
 
@@ -178,7 +197,10 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, ERC1
     error StepLock__ZeroSteps();
     error StepLock__ExceedsMaxReserved(uint256 requested, uint256 max);
     error StepLock__ExceedsMaxFreePerBatch(uint256 requested, uint256 maxFreePerBatch);
-    error StepLock__PublicBatchRequired();
+    /// @notice A new lock inside the relock cooldown; `allowedAt` is the first admitting timestamp.
+    error StepLock__RelockCooldown(uint256 allowedAt);
+    /// @notice `relockCooldownHours` outside `[MIN_RELOCK_COOLDOWN_HOURS, MAX_RELOCK_COOLDOWN_HOURS]`.
+    error StepLock__RelockCooldownOutOfRange(uint256 hours_);
     error StepLock__LockRecorded(address holder);
     error StepLock__WouldBeLapsed(uint256 potSteps, uint256 reserved);
     error StepLock__NotMinter();
@@ -236,6 +258,8 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, ERC1
     event MaxReservedStepsSet(uint256 previous, uint256 current);
     /// @notice `maxPriceSpreadBps` changed.
     event MaxPriceSpreadBpsSet(uint256 previous, uint256 current);
+    /// @notice `relockCooldownHours` changed (constructor: `previous` is 0). Whole hours.
+    event RelockCooldownSet(uint256 previous, uint256 current);
     /// @notice `pauser` changed.
     event PauserChanged(address indexed previousPauser, address indexed newPauser);
 
@@ -257,6 +281,8 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, ERC1
     ///                           `dispatcherIndex()`. Duplicates are listed once.
     /// @param maxReservedSteps_  Must be below the minter's `maxFreePerBatch()`.
     /// @param maxPriceSpreadBps_ `enable()` spread tolerance.
+    /// @param relockCooldownHours_ Relock cooldown in whole hours, within `[1, 168]` (story 046;
+    ///                           deploy default 1). No default in the contract.
     constructor(
         address initialOwner,
         IStepLockMinter minter_,
@@ -264,7 +290,8 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, ERC1
         IERC1155 nftToken_,
         uint256[] memory acceptedIndices_,
         uint256 maxReservedSteps_,
-        uint256 maxPriceSpreadBps_
+        uint256 maxPriceSpreadBps_,
+        uint256 relockCooldownHours_
     ) Ownable(initialOwner) {
         if (address(minter_) == address(0) || address(nftMinter_) == address(0) || address(nftToken_) == address(0)) {
             revert StepLock__ZeroAddress();
@@ -277,6 +304,7 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, ERC1
         }
         _setMaxReservedSteps(maxReservedSteps_);
         _setMaxPriceSpreadBps(maxPriceSpreadBps_);
+        _setRelockCooldownHours(relockCooldownHours_);
     }
 
     // =====================================================================
@@ -354,8 +382,9 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, ERC1
 
     /// @dev Story 037's admission sequence, unchanged in order: `enabled`; active gate (039);
     ///      `minter.sweepUnmetered()` (041); live/extend vs new (`Locked`, `LockRecorded`,
-    ///      `PublicBatchRequired`); `ExceedsMaxReserved`; `ExceedsMaxFreePerBatch`; the
-    ///      `batchPotSteps` backstop (041/042); the metered `WouldBeLapsed`.
+    ///      `RelockCooldown` (story 046, new locks only: extensions never reach it; it took the gap
+    ///      rule's slot)); `ExceedsMaxReserved`; `ExceedsMaxFreePerBatch`; the `batchPotSteps`
+    ///      backstop (041/042); the metered `WouldBeLapsed`.
     function _admit(address holder, uint256 steps) private returns (bool extending, uint256 reserved, uint256 p) {
         if (!enabled) revert StepLock__NotEnabled();
         address active = minter.lockGate();
@@ -372,7 +401,11 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, ERC1
             reserved = l.reserved + steps;
         } else {
             if (l.holder != address(0)) revert StepLock__LockRecorded(l.holder);
-            if (publicBatchRequired) revert StepLock__PublicBatchRequired();
+            uint256 ended = lockEndedAt;
+            if (ended != 0) {
+                uint256 allowedAt = ended + relockCooldownHours * 1 hours;
+                if (block.timestamp < allowedAt) revert StepLock__RelockCooldown(allowedAt);
+            }
             reserved = steps;
         }
 
@@ -395,9 +428,10 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, ERC1
     ///         `StepLock__Locked(holder, reserved)`. The holder's CLAIM: `k` (the k rule, see the
     ///         contract header) NFTs burn in total, so `k - 1` move from escrow to `pendingBurn` in
     ///         ascending index order and the remainder to `owed[holder]`; the lock ends,
-    ///         `publicBatchRequired` is set and `reserved` is returned. No live lock: a recorded
-    ///         (lapsed) lock is ended and its WHOLE escrow moves to `pendingBurn`;
-    ///         `publicBatchRequired` is cleared and `type(uint256).max` returned (a public batch).
+    ///         `lockEndedAt` is set (the relock cooldown starts, story 046) and `reserved` is
+    ///         returned. No live lock: a recorded (lapsed) lock is ended, its WHOLE escrow moves to
+    ///         `pendingBurn` and `lockEndedAt` is set (R2); with no lock recorded nothing is written.
+    ///         Either way `type(uint256).max` is returned (a public batch).
     ///         Finally `_settle()` tries every pending burn; it never reverts. A batch that reverts
     ///         later rolls all of this back.
     function authorize(address caller, uint256 potSteps) external onlyMinter nonReentrant returns (uint256 cap) {
@@ -406,7 +440,7 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, ERC1
             if (caller != l.holder) revert StepLock__Locked(l.holder, l.reserved);
             uint256 k = _claimK(l.reserved);
             delete _lock;
-            publicBatchRequired = true;
+            lockEndedAt = block.timestamp;
             (, uint256 refunded) = _releaseEscrow(l.holder, k == 0 ? 0 : k - NFTS_PER_STEP);
             emit LockClaimed(l.holder, l.reserved, potSteps, k, refunded);
             _settle();
@@ -414,10 +448,10 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, ERC1
         }
         if (l.holder != address(0)) {
             delete _lock;
+            lockEndedAt = block.timestamp;
             (uint256 forfeited,) = _releaseEscrow(address(0), type(uint256).max);
             emit LockLapsed(l.holder, l.reserved, potSteps, forfeited);
         }
-        publicBatchRequired = false;
         _settle();
         return type(uint256).max;
     }
@@ -472,7 +506,7 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, ERC1
     ///         a live lock, a reverting `potSteps()` (refund-on-revert, human ruling 2026-12-01), a
     ///         paused minter, an unwired / repointed gate or a paused NFTMinterV2, the whole escrow is
     ///         REFUNDED (owed back; the compulsory NFT stays burned).
-    /// @dev    Sets `publicBatchRequired` in both cases, so a public batch still separates two
+    /// @dev    Sets `lockEndedAt` in both cases (story 046), so the relock cooldown separates two
     ///         locks. Reverts `StepLock__NoLock` when no lock is recorded. A forfeit emits `LockLapsed`
     ///         then `LockCleared(holder, reserved, 0)` and tries the burns at once (`_settle()` never
     ///         reverts; a failed burn stays pending for `settle()`). Un-brickable: `potSteps()` is
@@ -492,7 +526,7 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, ERC1
                 && !nftMinter.paused();
         } catch {}
         delete _lock;
-        publicBatchRequired = true;
+        lockEndedAt = block.timestamp;
         if (lapsed) {
             (uint256 forfeited,) = _releaseEscrow(address(0), type(uint256).max);
             emit LockLapsed(l.holder, l.reserved, p, forfeited);
@@ -519,6 +553,14 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, ERC1
     // =====================================================================
     // Views
     // =====================================================================
+
+    /// @notice The first timestamp at which a NEW lock is admitted (story 046):
+    ///         `lockEndedAt + relockCooldownHours * 1 hours`, or 0 before any lock has ended. Tracks
+    ///         owner changes to `relockCooldownHours` at once. Extensions are never blocked.
+    function relockAllowedAt() external view returns (uint256) {
+        uint256 ended = lockEndedAt;
+        return ended == 0 ? 0 : ended + relockCooldownHours * 1 hours;
+    }
 
     /// @notice The recorded lock and whether it is live at the minter's current `potSteps()`.
     /// @return holder   The holder (`address(0)` when no lock is recorded).
@@ -633,6 +675,13 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, ERC1
     /// @notice Set the `enable()` spread tolerance in basis points.
     function setMaxPriceSpreadBps(uint256 newBps) external onlyOwner {
         _setMaxPriceSpreadBps(newBps);
+    }
+
+    /// @notice Set the relock cooldown in whole hours, within `[1, 168]` (story 046). Applies at
+    ///         once, to a running cooldown too (shortening opens it early, lengthening extends it).
+    ///         Not gated by pause or `enabled`.
+    function setRelockCooldownHours(uint256 newHours) external onlyOwner {
+        _setRelockCooldownHours(newHours);
     }
 
     /// @notice Set the pauser. `address(0)` disables pausing.
@@ -783,5 +832,13 @@ contract StepLockGate is IStepLockGate, Ownable, Pausable, ReentrancyGuard, ERC1
     function _setMaxPriceSpreadBps(uint256 newBps) private {
         emit MaxPriceSpreadBpsSet(maxPriceSpreadBps, newBps);
         maxPriceSpreadBps = newBps;
+    }
+
+    function _setRelockCooldownHours(uint256 newHours) private {
+        if (newHours < MIN_RELOCK_COOLDOWN_HOURS || newHours > MAX_RELOCK_COOLDOWN_HOURS) {
+            revert StepLock__RelockCooldownOutOfRange(newHours);
+        }
+        emit RelockCooldownSet(relockCooldownHours, newHours);
+        relockCooldownHours = newHours;
     }
 }

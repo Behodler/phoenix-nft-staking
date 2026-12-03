@@ -1299,6 +1299,7 @@ contract StepLockGateTest is Test {
         _authorize(carol, 0);
         batch.setPotSteps(0);
         batch.setBatchPotSteps(0);
+        vm.warp(gate.relockAllowedAt()); // story 046: the claim started the cooldown
         _lock(alice, 2, 3);
         _claim(alice, 1);
 
